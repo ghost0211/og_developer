@@ -2,6 +2,37 @@ import type { ChangelogLang, ChangelogRelease } from "@/lib/app/changelog";
 
 const BUNDLED_RELEASES_CN: ChangelogRelease[] = [
   {
+    tag: "v0.3.6",
+    name: "OG Developer v0.3.6",
+    date: "2026-11-30",
+    sections: [
+      {
+        type: "added",
+        title: "新功能",
+        items: [
+          {
+            title: "新建数据库参数完善",
+            desc: "支持配置 openGauss 兼容模式（DBCOMPATIBILITY）、所有者、字符编码与模板库（修改编码或区域设置时自动建议 template0），并在可折叠高级选项中支持排序规则、字符分类、表空间、最大连接数、数据库时区与数据库注释",
+          },
+        ],
+      },
+      {
+        type: "improved",
+        title: "改进",
+        items: [
+          {
+            title: "权限编辑级联可搜索下拉",
+            desc: "用户与权限编辑器的数据库、Schema、表（含 * 全部表）和角色成员升级为可搜索下拉框，支持跨库级联选择、目标库授权视图同步及目标库精准执行",
+          },
+          {
+            title: "新建用户与建库授权体验优化",
+            desc: "新建用户名称随「允许登录」动态切换为用户名/角色名并将「管理用户」更正为「管理员用户」；建库关联用户列表支持搜索并优先置顶业务登录账号",
+          },
+        ],
+      },
+    ],
+  },
+  {
     tag: "v0.3.5",
     name: "OG Developer v0.3.5",
     date: "2026-11-23",
@@ -195,6 +226,37 @@ const BUNDLED_RELEASES_CN: ChangelogRelease[] = [
 ];
 
 const BUNDLED_RELEASES_EN: ChangelogRelease[] = [
+  {
+    tag: "v0.3.6",
+    name: "OG Developer v0.3.6",
+    date: "2026-11-30",
+    sections: [
+      {
+        type: "added",
+        title: "Added",
+        items: [
+          {
+            title: "Full Create Database options",
+            desc: "Configure openGauss compatibility mode (DBCOMPATIBILITY), owner, encoding, and template (auto-suggesting template0 when encoding or locale changes), plus collapsible advanced options for LC_COLLATE, LC_CTYPE, tablespace, connection limit, DBTIMEZONE, and database comments",
+          },
+        ],
+      },
+      {
+        type: "improved",
+        title: "Improved",
+        items: [
+          {
+            title: "Cascading searchable privilege selectors",
+            desc: "Upgraded database, schema, table (including * for all tables), and member role targets in User & Privilege Admin to searchable dropdowns with custom input fallback, cross-database cascading, synced grant previews, and target-database SQL execution",
+          },
+          {
+            title: "Clearer user creation and database grant picker",
+            desc: "Dynamically switch between Username and Role name based on Allow login, clarify the Administrator user option, and add search plus LOGIN-first sorting to the database grant user list",
+          },
+        ],
+      },
+    ],
+  },
   {
     tag: "v0.3.5",
     name: "OG Developer v0.3.5",
