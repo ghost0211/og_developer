@@ -2,6 +2,41 @@ import type { ChangelogLang, ChangelogRelease } from "@/lib/app/changelog";
 
 const BUNDLED_RELEASES_CN: ChangelogRelease[] = [
   {
+    tag: "v0.3.8",
+    name: "OG Developer v0.3.8",
+    date: "2026-11-30",
+    sections: [
+      {
+        type: "added",
+        title: "新功能",
+        items: [
+          {
+            title: "原生 .ogpkg 加密数据包导出与智能导入",
+            desc: "支持将多表结构与数据高速打包为 .ogpkg 格式并可选密码加密；导入时自动校验并判断目标表是否存在，缺失表自动创建后再导入数据",
+          },
+        ],
+      },
+      {
+        type: "fixed",
+        title: "问题修复",
+        items: [
+          {
+            title: "修复顶层 BEGIN; 事务脚本被误拆成 PL/SQL 块",
+            desc: "修复前后端 SQL 拆分器误将顶层 BEGIN; 及事务修饰语句合并为 PL/SQL 块，以及相邻 CASE ... END 表达式与 DDL IF [NOT] EXISTS 导致语句边界错乱的问题",
+          },
+          {
+            title: "修复事务中止后连接卡死与二次执行误显旧报错文案",
+            desc: "升级内置 JDBC 插件至 0.1.34，自动回滚或回收中止事务连接，修复 25P02 误报历史错误原因的问题，原生多语句事务改为单连接执行并记录真实失败耗时",
+          },
+          {
+            title: "重新拖入未修改外部 SQL 文件自动同步磁盘内容",
+            desc: "重新打开或拖入同名且无本地未保存改动的外部 .sql 标签页时，自动加载磁盘最新内容",
+          },
+        ],
+      },
+    ],
+  },
+  {
     tag: "v0.3.7",
     name: "OG Developer v0.3.7",
     date: "2026-11-30",
@@ -243,6 +278,41 @@ const BUNDLED_RELEASES_CN: ChangelogRelease[] = [
 ];
 
 const BUNDLED_RELEASES_EN: ChangelogRelease[] = [
+  {
+    tag: "v0.3.8",
+    name: "OG Developer v0.3.8",
+    date: "2026-11-30",
+    sections: [
+      {
+        type: "added",
+        title: "Added",
+        items: [
+          {
+            title: "Native .ogpkg encrypted export & smart import",
+            desc: "Export multiple tables with schema and data into a fast native .ogpkg package with optional password encryption; smart import inspects target tables and automatically creates missing structures before loading data",
+          },
+        ],
+      },
+      {
+        type: "fixed",
+        title: "Fixed",
+        items: [
+          {
+            title: "Fix top-level BEGIN; transaction scripts misparsed as PL/SQL blocks",
+            desc: "Fixed frontend and backend SQL splitters treating top-level BEGIN; and transaction modifiers as PL/SQL BEGIN...END blocks, plus adjacent CASE ... END and DDL IF [NOT] EXISTS boundary mismatches",
+          },
+          {
+            title: "Fix aborted transaction leak and stale error replay on JDBC",
+            desc: "Upgraded bundled JDBC plugin to 0.1.34 with automatic ROLLBACK/cleanup of aborted transactions and proper 25P02 error reporting, pinned native multi-statement transactions to one connection, and recorded actual elapsed time for failed statements",
+          },
+          {
+            title: "Reload unmodified external SQL tabs on re-drop",
+            desc: "Reopening or re-dropping an external .sql file refreshes its tab with the latest disk contents when there are no unsaved local edits",
+          },
+        ],
+      },
+    ],
+  },
   {
     tag: "v0.3.7",
     name: "OG Developer v0.3.7",
