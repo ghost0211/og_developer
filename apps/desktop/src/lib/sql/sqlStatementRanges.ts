@@ -83,6 +83,7 @@ const SET_OPERATION_KEYWORDS = new Set(["UNION", "INTERSECT", "EXCEPT", "MINUS"]
 const SET_OPERATION_MODIFIER_KEYWORDS = new Set(["ALL", "DISTINCT"]);
 const ORACLE_LIKE_PL_SQL_DATABASES: ReadonlySet<DatabaseType> = new Set(["opengauss"]);
 const ORACLE_PL_SQL_BLOCK_STARTERS = new Set(["DECLARE", "BEGIN"]);
+const TRANSACTION_BEGIN_TAIL_WORDS = new Set(["TRANSACTION", "WORK", "ISOLATION", "READ", "DEFERRABLE", "NOT"]);
 // Plain CREATE TYPE ... AS OBJECT (...); ends with ");" and is not a PL/SQL block.
 // Only PACKAGE (spec), PACKAGE/TYPE BODY, and routine/trigger objects are PL/SQL blocks.
 const ORACLE_PL_SQL_CREATE_OBJECT_TYPES = new Set(["FUNCTION", "PROCEDURE", "TRIGGER", "PACKAGE"]);
@@ -1178,7 +1179,7 @@ export function isOraclePlSqlStatement(sql: string, databaseType?: DatabaseType)
 }
 
 function startsWithOraclePlSqlBlock(sql: string): boolean {
-  return startsWithOraclePlSqlBlockWords(oraclePlSqlWords(sql));
+  return startsWithOraclePlSqlBlockTokens(oraclePlSqlTokens(sql));
 }
 
 function startsWithPostgresDollarQuotedRoutinePrefix(sql: string): boolean {
@@ -1188,12 +1189,22 @@ function startsWithPostgresDollarQuotedRoutinePrefix(sql: string): boolean {
   return (words[objectIndex] === "FUNCTION" || words[objectIndex] === "PROCEDURE") && words[words.length - 1] === "AS";
 }
 
-function startsWithOraclePlSqlBlockWords(words: readonly string[]): boolean {
-  const first = words[0];
-  if (!first) return false;
-  if (ORACLE_PL_SQL_BLOCK_STARTERS.has(first)) return first !== "BEGIN" || words[1] !== "TRANSACTION";
-  if (first !== "CREATE") return false;
+function isTransactionBeginTailToken(token: OraclePlSqlToken | undefined): boolean {
+  if (!token) return true;
+  if (token.kind === "semicolon") return true;
+  return token.kind === "word" && TRANSACTION_BEGIN_TAIL_WORDS.has(token.value);
+}
 
+function startsWithOraclePlSqlBlockTokens(tokens: readonly OraclePlSqlToken[]): boolean {
+  const first = tokens[0];
+  if (!first || first.kind !== "word") return false;
+  if (ORACLE_PL_SQL_BLOCK_STARTERS.has(first.value)) {
+    if (first.value !== "BEGIN") return true;
+    return !isTransactionBeginTailToken(tokens[1]);
+  }
+  if (first.value !== "CREATE") return false;
+
+  const words = oraclePlSqlWordValues(tokens);
   const index = skipOraclePlSqlCreateModifiers(words, 1);
   // PACKAGE BODY / TYPE BODY are programmable blocks with an outer END.
   if (words[index] === "PACKAGE" && words[index + 1] === "BODY") return true;
@@ -1222,8 +1233,8 @@ function skipOraclePlSqlCreateModifiers(words: readonly string[], startIndex: nu
 
 function oraclePlSqlBlockEnd(sql: string): number | null {
   const tokens = oraclePlSqlTokens(sql);
+  if (!startsWithOraclePlSqlBlockTokens(tokens)) return null;
   const words = oraclePlSqlWordValues(tokens);
-  if (!startsWithOraclePlSqlBlockWords(words)) return null;
 
   // Package/type specifications have no BEGIN — only declarations closed by
   // END [name];. Bodies also own an outer END beyond nested routine END pairs.
@@ -1244,27 +1255,35 @@ function oraclePlSqlBlockEnd(sql: string): number | null {
       continue;
     }
     if (token.value === "BEGIN") {
-      if (tokens[index - 1]?.kind === "word" && tokens[index - 1]?.value === "TRANSACTION") continue;
-      const previous = previousWordToken(tokens, index);
-      if (previous === "END") continue;
+      const previous = adjacentWordToken(tokens, index - 1);
+      if (previous === "TRANSACTION" || previous === "END") continue;
+      if (isTransactionBeginTailToken(tokens[index + 1])) continue;
       sawBegin = true;
       if (stack[stack.length - 1] === "DECLARATION") stack[stack.length - 1] = "BLOCK";
       else stack.push("BLOCK");
       continue;
     }
     if (token.value === "IF") {
-      const previous = previousWordToken(tokens, index);
-      if (previous !== "END" && previous !== "ELSIF") stack.push("IF");
+      const previous = adjacentWordToken(tokens, index - 1);
+      if (previous === "END" || previous === "ELSIF") continue;
+      const next1 = adjacentWordToken(tokens, index + 1);
+      const next2 = adjacentWordToken(tokens, index + 2);
+      // Skip DDL `IF EXISTS <obj>` / `IF NOT EXISTS <obj>`, while preserving
+      // PL/SQL `IF EXISTS (SELECT ...)` / `IF NOT EXISTS (SELECT ...)`.
+      if (next1 === "EXISTS" && tokens[index + 2]?.value !== "(") continue;
+      if (next1 === "NOT" && next2 === "EXISTS" && tokens[index + 3]?.value !== "(") continue;
+      stack.push("IF");
       continue;
     }
     if (token.value === "LOOP") {
-      if (previousWordToken(tokens, index) !== "END") stack.push("LOOP");
+      if (adjacentWordToken(tokens, index - 1) !== "END") stack.push("LOOP");
       continue;
     }
     if (token.value === "CASE") {
-      // Both CASE statements and CASE expressions own an END. The CASE token
-      // following END CASE is ignored below, so it cannot start a new scope.
-      if (previousWordToken(tokens, index) !== "END") stack.push("CASE");
+      // Both CASE statements and CASE expressions own an END. Only the CASE
+      // token immediately following END (`END CASE`) is a terminator suffix;
+      // punctuation such as `,` or `/` separates adjacent CASE expressions.
+      if (adjacentWordToken(tokens, index - 1) !== "END") stack.push("CASE");
       continue;
     }
     if (token.value === "END") {
@@ -1275,7 +1294,7 @@ function oraclePlSqlBlockEnd(sql: string): number | null {
         stack.pop();
         continue;
       }
-      const next = nextWordToken(tokens, index);
+      const next = adjacentWordToken(tokens, index + 1);
       const target = ORACLE_PL_SQL_TERMINATORS.has(next ?? "") ? next : top === "OBJECT_BODY" || top === "OBJECT_SPEC" ? top : "BLOCK";
       if (top === target || (target === "BLOCK" && top === "BLOCK")) stack.pop();
       continue;
@@ -1310,7 +1329,7 @@ function oraclePlSqlWords(sql: string): string[] {
 }
 
 interface OraclePlSqlToken {
-  kind: "word" | "semicolon";
+  kind: "word" | "semicolon" | "punct";
   value: string;
   from: number;
   to: number;
@@ -1323,6 +1342,8 @@ function oraclePlSqlWordValues(tokens: readonly OraclePlSqlToken[]): string[] {
 function oraclePlSqlTokens(sql: string): OraclePlSqlToken[] {
   const tokens: OraclePlSqlToken[] = [];
   let state: QuoteState | "lineComment" | "blockComment" = "none";
+  let dollarTag = "";
+  let tokenStart = 0;
   let i = 0;
 
   while (i < sql.length) {
@@ -1343,12 +1364,29 @@ function oraclePlSqlTokens(sql: string): OraclePlSqlToken[] {
       i += 1;
       continue;
     }
+    if (state === "dollar") {
+      const closingTag = `$${dollarTag}$`;
+      if (ch === "$" && sql.startsWith(closingTag, i)) {
+        i += closingTag.length;
+        tokens.push({ kind: "punct", value: "$$", from: tokenStart, to: i });
+        state = "none";
+        dollarTag = "";
+        continue;
+      }
+      i += 1;
+      continue;
+    }
     if (state === "single") {
       if (ch === "'" && next === "'") {
         i += 2;
         continue;
       }
-      if (ch === "'") state = "none";
+      if (ch === "'") {
+        i += 1;
+        tokens.push({ kind: "punct", value: "''", from: tokenStart, to: i });
+        state = "none";
+        continue;
+      }
       i += 1;
       continue;
     }
@@ -1357,11 +1395,20 @@ function oraclePlSqlTokens(sql: string): OraclePlSqlToken[] {
         i += 2;
         continue;
       }
-      if (ch === '"') state = "none";
+      if (ch === '"') {
+        i += 1;
+        tokens.push({ kind: "punct", value: '""', from: tokenStart, to: i });
+        state = "none";
+        continue;
+      }
       i += 1;
       continue;
     }
 
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
     if (ch === "-" && next === "-") {
       state = "lineComment";
       i += 2;
@@ -1373,14 +1420,26 @@ function oraclePlSqlTokens(sql: string): OraclePlSqlToken[] {
       continue;
     }
     if (ch === "'") {
+      tokenStart = i;
       state = "single";
       i += 1;
       continue;
     }
     if (ch === '"') {
+      tokenStart = i;
       state = "double";
       i += 1;
       continue;
+    }
+    if (ch === "$") {
+      const tagMatch = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(sql.slice(i));
+      if (tagMatch) {
+        tokenStart = i;
+        dollarTag = tagMatch[0].slice(1, -1);
+        state = "dollar";
+        i += tagMatch[0].length;
+        continue;
+      }
     }
     if (ch === ";" || ch === "；") {
       tokens.push({ kind: "semicolon", value: ";", from: i, to: i + 1 });
@@ -1395,24 +1454,16 @@ function oraclePlSqlTokens(sql: string): OraclePlSqlToken[] {
       tokens.push({ kind: "word", value: sql.slice(from, i).toUpperCase(), from, to: i });
       continue;
     }
+    tokens.push({ kind: "punct", value: ch, from: i, to: i + 1 });
     i += 1;
   }
 
   return tokens;
 }
 
-function previousWordToken(tokens: Array<{ kind: "word" | "semicolon"; value: string }>, index: number): string | null {
-  for (let i = index - 1; i >= 0; i -= 1) {
-    if (tokens[i].kind === "word") return tokens[i].value;
-  }
-  return null;
-}
-
-function nextWordToken(tokens: Array<{ kind: "word" | "semicolon"; value: string }>, index: number): string | null {
-  for (let i = index + 1; i < tokens.length; i += 1) {
-    if (tokens[i].kind === "word") return tokens[i].value;
-  }
-  return null;
+function adjacentWordToken(tokens: readonly OraclePlSqlToken[], index: number): string | null {
+  const token = tokens[index];
+  return token?.kind === "word" ? token.value : null;
 }
 
 function isAtLineStart(sql: string, pos: number): boolean {

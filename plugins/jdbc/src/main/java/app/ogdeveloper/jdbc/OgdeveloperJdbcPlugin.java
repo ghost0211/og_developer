@@ -239,12 +239,24 @@ public final class OgdeveloperJdbcPlugin {
         return response;
     }
 
-    private static String throwableMessage(Throwable error) {
+    static String throwableMessage(Throwable error) {
         List<Throwable> causes = new ArrayList<>();
         Throwable cause = error;
         while (cause != null && !causes.contains(cause)) {
             causes.add(cause);
             cause = cause.getCause();
+        }
+        // pgJDBC / openGauss JDBC attaches the prior statement's exception as
+        // the `cause` (`transactionFailCause`) of a subsequent 25P02 ("current
+        // transaction is aborted") error. Walking causes from the leaf upward
+        // would disguise 25P02 as an older, unrelated query's error message.
+        for (Throwable current : causes) {
+            if (current instanceof SQLException sqlEx && "25P02".equals(sqlEx.getSQLState())) {
+                String message = informativeThrowableMessage(sqlEx);
+                if (message != null) {
+                    return message;
+                }
+            }
         }
         for (int i = causes.size() - 1; i >= 0; i--) {
             Throwable current = causes.get(i);
@@ -656,7 +668,12 @@ public final class OgdeveloperJdbcPlugin {
         }
         String key = connectionKey(connection);
         if (sharedConnection != null && key.equals(sharedConnectionKey) && !sharedConnection.isClosed()) {
-            return sharedConnection;
+            if (isTransactionAborted(sharedConnection)) {
+                recoverAbortedTransaction(sharedConnection, true);
+            }
+            if (sharedConnection != null && !sharedConnection.isClosed()) {
+                return sharedConnection;
+            }
         }
         closeSharedConnection();
 
@@ -907,6 +924,105 @@ public final class OgdeveloperJdbcPlugin {
         }
     }
 
+    static String connectionTransactionState(Connection conn) {
+        if (conn == null) {
+            return null;
+        }
+        try {
+            if (conn.isClosed()) {
+                return null;
+            }
+        } catch (SQLException | RuntimeException | Error ignored) {
+            return null;
+        }
+        String direct = readTransactionStateName(conn);
+        if (direct != null) {
+            return direct;
+        }
+        try {
+            Class<?> baseConnClass = Class.forName(
+                "org.postgresql.core.BaseConnection",
+                false,
+                conn.getClass().getClassLoader()
+            );
+            if (conn.isWrapperFor(baseConnClass)) {
+                Object unwrapped = conn.unwrap(baseConnClass);
+                if (unwrapped != null && unwrapped != conn) {
+                    return readTransactionStateName(unwrapped);
+                }
+            }
+        } catch (ClassNotFoundException | SQLException | RuntimeException | Error ignored) {
+        }
+        return null;
+    }
+
+    private static String readTransactionStateName(Object target) {
+        try {
+            Method getTransactionState = target.getClass().getMethod("getTransactionState");
+            Object state = getTransactionState.invoke(target);
+            return state == null ? null : state.toString();
+        } catch (ReflectiveOperationException | RuntimeException | Error ignored) {
+            return null;
+        }
+    }
+
+    static boolean isTransactionAborted(Connection conn) {
+        return "FAILED".equalsIgnoreCase(connectionTransactionState(conn));
+    }
+
+    static boolean isTransactionOpen(Connection conn) {
+        return "OPEN".equalsIgnoreCase(connectionTransactionState(conn));
+    }
+
+    static boolean isAbortedTransactionError(Throwable error) {
+        List<Throwable> seen = new ArrayList<>();
+        Throwable current = error;
+        while (current != null && !seen.contains(current)) {
+            seen.add(current);
+            if (current instanceof SQLException sqlEx && "25P02".equals(sqlEx.getSQLState())) {
+                return true;
+            }
+            String message = current.getMessage();
+            if (message != null && message.toLowerCase(Locale.ROOT).contains("current transaction is aborted")) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    static boolean recoverAbortedTransaction(Connection conn, boolean closeSharedOnFailure) {
+        if (conn == null) {
+            return false;
+        }
+        boolean recovered = false;
+        try {
+            if (!conn.isClosed()) {
+                if (!conn.getAutoCommit()) {
+                    conn.rollback();
+                } else {
+                    try (Statement rb = conn.createStatement()) {
+                        rb.execute("ROLLBACK");
+                    }
+                }
+                recovered = !isTransactionAborted(conn);
+            }
+        } catch (SQLException | RuntimeException | Error ignored) {
+            recovered = false;
+        }
+        if (!recovered) {
+            if (closeSharedOnFailure && conn == sharedConnection) {
+                closeSharedConnection();
+            } else {
+                try {
+                    conn.close();
+                } catch (SQLException | RuntimeException | Error ignored) {
+                }
+            }
+        }
+        return recovered;
+    }
+
     private static JsonNode executeQuery(
         JsonNode connection,
         String sql,
@@ -918,66 +1034,76 @@ public final class OgdeveloperJdbcPlugin {
     ) throws Exception {
         long start = System.nanoTime();
         Connection conn = openConnection(connection);
-        applyExecutionContext(connection, conn, database, schema);
-        boolean drainOpenGaussOutput = openGaussOutputSupported(connection);
-        if (drainOpenGaussOutput) {
-            enableOpenGaussOutput(conn);
-        }
-        JdbcDriverQuirks quirks = driverQuirks(connection);
-        try (Statement statement = conn.createStatement()) {
-            applyStatementOptions(statement, maxRows, fetchSize, timeoutSecs, quirks);
-            String trimmedSql = trimStatementSql(sql);
-            ExecutedStatement executed = executeStatementForResult(statement, trimmedSql, quirks);
-            ObjectNode result = MAPPER.createObjectNode();
-            ArrayNode columns = MAPPER.createArrayNode();
-            ArrayNode rows = MAPPER.createArrayNode();
-            boolean truncated = false;
-
-            try (ResultSet rs = executed.resultSet()) {
-                if (rs != null) {
-                    ResultSetMetaData meta = rs.getMetaData();
-                    int columnCount = meta.getColumnCount();
-                    for (int i = 1; i <= columnCount; i++) {
-                        String label = meta.getColumnLabel(i);
-                        columns.add(label == null || label.isBlank() ? meta.getColumnName(i) : label);
-                    }
-                    while (rs.next()) {
-                        if (rows.size() >= maxRows) {
-                            truncated = true;
-                            break;
-                        }
-                        ArrayNode row = MAPPER.createArrayNode();
-                        for (int i = 1; i <= columnCount; i++) {
-                            row.add(MAPPER.valueToTree(readValue(rs, meta, i)));
-                        }
-                        rows.add(row);
-                    }
-                }
+        try {
+            boolean inOpenTransactionBefore = isTransactionOpen(conn);
+            if (!inOpenTransactionBefore) {
+                applyExecutionContext(connection, conn, database, schema);
             }
-
-            result.set("columns", columns);
-            result.set("rows", rows);
-            result.put("affected_rows", columns.isEmpty() ? Math.max(executed.updateCount(), 0) : 0);
-            result.put("execution_time_ms", (System.nanoTime() - start) / 1_000_000);
-            result.put("truncated", truncated);
-            ArrayNode messages = MAPPER.createArrayNode();
-            appendStatementWarnings(statement, messages);
+            boolean drainOpenGaussOutput = !inOpenTransactionBefore && openGaussOutputSupported(connection);
             if (drainOpenGaussOutput) {
-                // put_line lines arrive through BOTH channels on the official
-                // driver (NOTICE warnings + get_lines buffer); keep drained
-                // lines that warnings did not already carry (e.g. buffered by
-                // an earlier run on this connection).
-                ArrayNode drained = drainOpenGaussOutput(conn);
-                for (JsonNode line : drained) {
-                    if (!arrayNodeHasText(messages, line.asText())) {
-                        messages.add(line);
+                enableOpenGaussOutput(conn);
+            }
+            JdbcDriverQuirks quirks = driverQuirks(connection);
+            try (Statement statement = conn.createStatement()) {
+                applyStatementOptions(statement, maxRows, fetchSize, timeoutSecs, quirks);
+                String trimmedSql = trimStatementSql(sql);
+                ExecutedStatement executed = executeStatementForResult(statement, trimmedSql, quirks);
+                ObjectNode result = MAPPER.createObjectNode();
+                ArrayNode columns = MAPPER.createArrayNode();
+                ArrayNode rows = MAPPER.createArrayNode();
+                boolean truncated = false;
+
+                try (ResultSet rs = executed.resultSet()) {
+                    if (rs != null) {
+                        ResultSetMetaData meta = rs.getMetaData();
+                        int columnCount = meta.getColumnCount();
+                        for (int i = 1; i <= columnCount; i++) {
+                            String label = meta.getColumnLabel(i);
+                            columns.add(label == null || label.isBlank() ? meta.getColumnName(i) : label);
+                        }
+                        while (rs.next()) {
+                            if (rows.size() >= maxRows) {
+                                truncated = true;
+                                break;
+                            }
+                            ArrayNode row = MAPPER.createArrayNode();
+                            for (int i = 1; i <= columnCount; i++) {
+                                row.add(MAPPER.valueToTree(readValue(rs, meta, i)));
+                            }
+                            rows.add(row);
+                        }
                     }
                 }
+
+                result.set("columns", columns);
+                result.set("rows", rows);
+                result.put("affected_rows", columns.isEmpty() ? Math.max(executed.updateCount(), 0) : 0);
+                result.put("execution_time_ms", (System.nanoTime() - start) / 1_000_000);
+                result.put("truncated", truncated);
+                ArrayNode messages = MAPPER.createArrayNode();
+                appendStatementWarnings(statement, messages);
+                if (drainOpenGaussOutput && !isTransactionOpen(conn) && !isTransactionAborted(conn)) {
+                    // put_line lines arrive through BOTH channels on the official
+                    // driver (NOTICE warnings + get_lines buffer); keep drained
+                    // lines that warnings did not already carry (e.g. buffered by
+                    // an earlier run on this connection).
+                    ArrayNode drained = drainOpenGaussOutput(conn);
+                    for (JsonNode line : drained) {
+                        if (!arrayNodeHasText(messages, line.asText())) {
+                            messages.add(line);
+                        }
+                    }
+                }
+                if (!messages.isEmpty()) {
+                    result.set("messages", messages);
+                }
+                return result;
             }
-            if (!messages.isEmpty()) {
-                result.set("messages", messages);
+        } catch (SQLException | RuntimeException | Error error) {
+            if (isTransactionAborted(conn) || isAbortedTransactionError(error)) {
+                recoverAbortedTransaction(conn, true);
             }
-            return result;
+            throw error;
         }
     }
 
@@ -1139,7 +1265,17 @@ public final class OgdeveloperJdbcPlugin {
     ) throws Exception {
         long start = System.nanoTime();
         Connection conn = openConnection(connection);
-        applyExecutionContext(connection, conn, database, schema);
+        boolean inOpenTransactionBefore = isTransactionOpen(conn);
+        if (!inOpenTransactionBefore) {
+            try {
+                applyExecutionContext(connection, conn, database, schema);
+            } catch (SQLException | RuntimeException | Error error) {
+                if (isTransactionAborted(conn) || isAbortedTransactionError(error)) {
+                    recoverAbortedTransaction(conn, true);
+                }
+                throw error;
+            }
+        }
         JdbcDriverQuirks quirks = driverQuirks(connection);
         boolean restoreAutoCommit = beginPagedQueryTransaction(connection, conn);
         Statement statement;
@@ -1147,6 +1283,9 @@ public final class OgdeveloperJdbcPlugin {
             statement = createPagedQueryStatement(conn);
         } catch (Exception | LinkageError error) {
             restorePagedQueryTransaction(conn, restoreAutoCommit);
+            if (isTransactionAborted(conn) || isAbortedTransactionError(error)) {
+                recoverAbortedTransaction(conn, true);
+            }
             throw error;
         }
         try {
@@ -1200,6 +1339,9 @@ public final class OgdeveloperJdbcPlugin {
             } catch (Exception ignored) {
             }
             restorePagedQueryTransaction(conn, restoreAutoCommit);
+            if (isTransactionAborted(conn) || isAbortedTransactionError(error)) {
+                recoverAbortedTransaction(conn, true);
+            }
             throw error;
         }
     }
@@ -1417,87 +1559,96 @@ public final class OgdeveloperJdbcPlugin {
         String mode
     ) throws Exception {
         Connection conn = openConnection(connection);
-        applyExecutionContext(connection, conn, database, schema);
-
-        boolean autotrace = "autotrace".equalsIgnoreCase(mode);
-        String planText = null;
-        String dmMethod = null;
-
-        if (autotrace) {
-            if (!isSafeAutotraceSql(sql)) {
-                throw new IllegalArgumentException("unsafe");
+        try {
+            if (!isTransactionOpen(conn)) {
+                applyExecutionContext(connection, conn, database, schema);
             }
-            // ── Autotrace mode: execute SQL first, then getExplainInfo(stmt) ──
-            boolean monitorEnabled = false;
-            try (Statement s = conn.createStatement()) {
-                s.execute("SF_SET_SESSION_PARA_VALUE('MONITOR_SQL_EXEC', 1)");
-                monitorEnabled = true;
-            } catch (Exception ignored) {}
 
-            try {
-                try (Statement stmt = conn.createStatement()) {
-                    if (timeoutSecs >= 0) {
-                        try { stmt.setQueryTimeout(timeoutSecs); } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {}
-                    }
-                    boolean hasResultSet = stmt.execute(trimStatementSql(sql));
-                    if (hasResultSet) {
-                        try (ResultSet rs = stmt.getResultSet()) {
-                            while (rs.next()) { /* consume */ }
+            boolean autotrace = "autotrace".equalsIgnoreCase(mode);
+            String planText = null;
+            String dmMethod = null;
+
+            if (autotrace) {
+                if (!isSafeAutotraceSql(sql)) {
+                    throw new IllegalArgumentException("unsafe");
+                }
+                // ── Autotrace mode: execute SQL first, then getExplainInfo(stmt) ──
+                boolean monitorEnabled = false;
+                try (Statement s = conn.createStatement()) {
+                    s.execute("SF_SET_SESSION_PARA_VALUE('MONITOR_SQL_EXEC', 1)");
+                    monitorEnabled = true;
+                } catch (Exception ignored) {}
+
+                try {
+                    try (Statement stmt = conn.createStatement()) {
+                        if (timeoutSecs >= 0) {
+                            try { stmt.setQueryTimeout(timeoutSecs); } catch (SQLFeatureNotSupportedException | UnsupportedOperationException ignored) {}
+                        }
+                        boolean hasResultSet = stmt.execute(trimStatementSql(sql));
+                        if (hasResultSet) {
+                            try (ResultSet rs = stmt.getResultSet()) {
+                                while (rs.next()) { /* consume */ }
+                            }
+                        }
+
+                        // Try DM getExplainInfo(Statement)
+                        try {
+                            Class<?> dmConnClass = Class.forName("dm.jdbc.driver.DmdbConnection");
+                            if (dmConnClass.isInstance(conn)) {
+                                Method m = dmConnClass.getMethod("getExplainInfo", Statement.class);
+                                planText = (String) m.invoke(dmConnClass.cast(conn), stmt);
+                                dmMethod = "getExplainInfo(stmt)";
+                            }
+                        } catch (ClassNotFoundException | NoSuchMethodException e) {
+                            // Not DM or DM driver version doesn't support it
                         }
                     }
-
-                    // Try DM getExplainInfo(Statement)
-                    try {
-                        Class<?> dmConnClass = Class.forName("dm.jdbc.driver.DmdbConnection");
-                        if (dmConnClass.isInstance(conn)) {
-                            Method m = dmConnClass.getMethod("getExplainInfo", Statement.class);
-                            planText = (String) m.invoke(dmConnClass.cast(conn), stmt);
-                            dmMethod = "getExplainInfo(stmt)";
-                        }
-                    } catch (ClassNotFoundException | NoSuchMethodException e) {
-                        // Not DM or DM driver version doesn't support it
+                } finally {
+                    if (monitorEnabled) {
+                        try (Statement s = conn.createStatement()) {
+                            s.execute("SF_SET_SESSION_PARA_VALUE('MONITOR_SQL_EXEC', 0)");
+                        } catch (Exception ignored) {}
                     }
                 }
-            } finally {
-                if (monitorEnabled) {
-                    try (Statement s = conn.createStatement()) {
-                        s.execute("SF_SET_SESSION_PARA_VALUE('MONITOR_SQL_EXEC', 0)");
-                    } catch (Exception ignored) {}
+            } else {
+                // ── Explain mode: direct plan via getExplainInfo(sqlStr), no execution ──
+                try {
+                    Class<?> dmConnClass = Class.forName("dm.jdbc.driver.DmdbConnection");
+                    if (dmConnClass.isInstance(conn)) {
+                        Method m = dmConnClass.getMethod("getExplainInfo", String.class);
+                        planText = (String) m.invoke(dmConnClass.cast(conn), sql);
+                        dmMethod = "getExplainInfo(sql)";
+                    }
+                } catch (ClassNotFoundException | NoSuchMethodException e) {
+                    // Not DM or DM driver version doesn't support it
                 }
             }
-        } else {
-            // ── Explain mode: direct plan via getExplainInfo(sqlStr), no execution ──
-            try {
-                Class<?> dmConnClass = Class.forName("dm.jdbc.driver.DmdbConnection");
-                if (dmConnClass.isInstance(conn)) {
-                    Method m = dmConnClass.getMethod("getExplainInfo", String.class);
-                    planText = (String) m.invoke(dmConnClass.cast(conn), sql);
-                    dmMethod = "getExplainInfo(sql)";
-                }
-            } catch (ClassNotFoundException | NoSuchMethodException e) {
-                // Not DM or DM driver version doesn't support it
-            }
-        }
 
-        // Fallback: if DM method didn't work, try standard EXPLAIN
-        if (planText == null || planText.trim().isEmpty()) {
-            try (Statement explainStmt = conn.createStatement();
-                 ResultSet rs = explainStmt.executeQuery("EXPLAIN " + sql)) {
-                StringBuilder sb = new StringBuilder();
-                while (rs.next()) {
-                    sb.append(rs.getString(1)).append("\n");
+            // Fallback: if DM method didn't work, try standard EXPLAIN
+            if (planText == null || planText.trim().isEmpty()) {
+                try (Statement explainStmt = conn.createStatement();
+                     ResultSet rs = explainStmt.executeQuery("EXPLAIN " + sql)) {
+                    StringBuilder sb = new StringBuilder();
+                    while (rs.next()) {
+                        sb.append(rs.getString(1)).append("\n");
+                    }
+                    planText = sb.toString().trim();
                 }
-                planText = sb.toString().trim();
+                dmMethod = "explain(sql)";
             }
-            dmMethod = "explain(sql)";
-        }
 
-        ObjectNode result = MAPPER.createObjectNode();
-        result.put("ok", true);
-        result.put("plan", planText != null ? planText : "");
-        result.put("has_actual_stats", "getExplainInfo(stmt)".equals(dmMethod));
-        result.put("mode", autotrace ? "autotrace" : "explain");
-        return result;
+            ObjectNode result = MAPPER.createObjectNode();
+            result.put("ok", true);
+            result.put("plan", planText != null ? planText : "");
+            result.put("has_actual_stats", "getExplainInfo(stmt)".equals(dmMethod));
+            result.put("mode", autotrace ? "autotrace" : "explain");
+            return result;
+        } catch (SQLException | RuntimeException | Error error) {
+            if (isTransactionAborted(conn) || isAbortedTransactionError(error)) {
+                recoverAbortedTransaction(conn, true);
+            }
+            throw error;
+        }
     }
 
     private static void applyStatementOptions(

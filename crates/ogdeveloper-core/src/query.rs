@@ -201,10 +201,16 @@ fn empty_query_result(execution_time_ms: u128) -> db::QueryResult {
     db::QueryResult { execution_time_ms, ..Default::default() }
 }
 
+#[cfg(test)]
 fn error_query_result(message: String) -> db::QueryResult {
+    error_query_result_with_elapsed(message, 0)
+}
+
+fn error_query_result_with_elapsed(message: String, execution_time_ms: u128) -> db::QueryResult {
     db::QueryResult {
         columns: vec!["Error".to_string()],
         rows: vec![vec![serde_json::Value::String(message)]],
+        execution_time_ms,
         ..Default::default()
     }
 }
@@ -766,10 +772,11 @@ async fn do_execute_typed(
             let sql = sql.to_string();
             let schema = schema.map(str::to_string);
             let database = database.unwrap_or_else(|| config.effective_database().unwrap_or("")).to_string();
+            let recovery_database = database.clone();
             let max_rows = options.max_rows;
             let plugin_timeout = query_timeout;
             drop(connections);
-            wait_for_query_opt(cancel_token, query_timeout, async move {
+            let result = wait_for_query_opt(cancel_token, query_timeout, async move {
                 if let Some(session_id) = options.result_session_id.as_deref() {
                     let params = external_driver_fetch_query_page_params(
                         config.as_ref(),
@@ -792,7 +799,13 @@ async fn do_execute_typed(
                     session.invoke_with_timeout::<db::QueryResult>("executeQuery", params, plugin_timeout).await
                 }
             })
-            .await
+            .await;
+            if let Err(ref err) = result {
+                if db::postgres::is_aborted_transaction_error(err) {
+                    recover_external_driver_aborted_transaction(state, pool_key, &recovery_database).await;
+                }
+            }
+            result
         }
     };
 
@@ -1018,7 +1031,7 @@ pub async fn execute_multi_core_with_options_for_client_and_progress_typed(
     .await;
     let external_driver = pool_uses_external_driver(state, &pool_key).await;
     let (ref attempt_results, ref attempt_failure) = first_attempt;
-    let is_connection_failure = attempt_failure.as_ref().is_some_and(|err| {
+    let is_connection_failure = attempt_failure.as_ref().is_some_and(|(err, _)| {
         matches!(pool_error_action(db_type, err), PoolErrorAction::ReconnectAndRetry)
             || (external_driver && is_external_driver_connection_error(err))
     });
@@ -1027,13 +1040,13 @@ pub async fn execute_multi_core_with_options_for_client_and_progress_typed(
         && !statements.iter().any(|stmt| is_write_sql(stmt))
         && !is_canceled(&cancel_token);
     if retryable {
-        let err = attempt_failure.clone().unwrap_or_default();
+        let err = attempt_failure.as_ref().map(|(e, _)| e.clone()).unwrap_or_default();
         log::warn!("[query] retrying batch once on fresh pool after connection error: {err}");
         // The batch path resolves pools by the base `{connection}:{database}`
         // key and never by client session, so the rebuild must not be
         // session-scoped either.
         rebuild_pool_after_connection_error(state, connection_id, Some(database), &pool_key, None).await;
-        let (results, _) = execute_multi_statements_once(
+        let (mut results, retry_failure) = execute_multi_statements_once(
             state,
             connection_id,
             database,
@@ -1044,17 +1057,55 @@ pub async fn execute_multi_core_with_options_for_client_and_progress_typed(
             db_type,
         )
         .await;
+        if let Some((err, elapsed_ms)) = retry_failure {
+            let failed_index = results.len();
+            results.push(ExecuteMultiResult::execution_error_with_index(
+                error_query_result_with_elapsed(err, elapsed_ms),
+                failed_index,
+            ));
+        }
         // The retried batch starts from a fresh pool and re-runs every
         // statement in order, superseding the partial first attempt.
         return Ok(results);
     }
     let (mut results, failure) = first_attempt;
-    if let Some(err) = failure {
+    if let Some((err, elapsed_ms)) = failure {
         // Mark the failing statement so callers see the error in sequence.
         let failed_index = results.len();
-        results.push(ExecuteMultiResult::execution_error_with_index(error_query_result(err), failed_index));
+        results.push(ExecuteMultiResult::execution_error_with_index(
+            error_query_result_with_elapsed(err, elapsed_ms),
+            failed_index,
+        ));
     }
     Ok(results)
+}
+
+async fn recover_external_driver_aborted_transaction(state: &AppState, pool_key: &str, database: &str) {
+    let target = {
+        let connections = state.connections.read().await;
+        match connections.get(pool_key).or_else(|| connections.get(pool_key.split(':').next().unwrap_or(pool_key))) {
+            Some(PoolKind::ExternalDriver { config, session, .. }) => Some((config.clone(), session.clone())),
+            _ => None,
+        }
+    };
+    let Some((config, session)) = target else {
+        return;
+    };
+    let params = external_driver_query_params(config.as_ref(), database, None, "ROLLBACK", Some(1));
+    match session
+        .invoke_with_timeout::<db::QueryResult>("executeQuery", params, Some(std::time::Duration::from_secs(5)))
+        .await
+    {
+        Ok(_) => {
+            log::info!("[query] rolled back aborted external driver transaction on '{pool_key}'");
+        }
+        Err(rb_err) => {
+            log::warn!(
+                "[query] failed to rollback aborted external driver transaction on '{pool_key}' ({rb_err}); discarding pool"
+            );
+            state.remove_pool_by_key(pool_key).await;
+        }
+    }
 }
 
 async fn execute_multi_statements_once(
@@ -1066,7 +1117,7 @@ async fn execute_multi_statements_once(
     options: &QueryExecutionOptions,
     statements: &[String],
     db_type: Option<DatabaseType>,
-) -> (Vec<ExecuteMultiResult>, Option<String>) {
+) -> (Vec<ExecuteMultiResult>, Option<(String, u128)>) {
     let pool_key = format!("{connection_id}:{database}");
     let pool_db_type = db_type;
     let connections = state.connections.read().await;
@@ -1074,63 +1125,118 @@ async fn execute_multi_statements_once(
         connections.get(&pool_key).ok_or_else(|| QueryExecutionError::Legacy("Connection not found".to_string()));
     let pool = match pool {
         Ok(pool) => pool,
-        Err(err) => return (Vec::new(), Some(err.into_legacy_string())),
+        Err(err) => return (Vec::new(), Some((err.into_legacy_string(), 0))),
     };
 
-    let outcome: Result<(Vec<ExecuteMultiResult>, Option<String>), QueryExecutionError> = match pool {
+    let outcome: Result<(Vec<ExecuteMultiResult>, Option<(String, u128)>), QueryExecutionError> = match pool {
         PoolKind::Postgres(p) => {
             let p = p.clone();
             let schema = schema.map(|s| s.to_string());
             let cancel_context = state.get_postgres_cancel_context(&pool_key).await;
             let budget =
                 operation_budget_for_pool_key(state, &pool_key, resolve_query_timeout(options.timeout_secs)).await;
+            let prefer_text_protocol = postgres_prefers_text_protocol(pool_db_type);
             drop(connections);
-            let mut results = Vec::new();
-            for (i, stmt) in statements.iter().enumerate() {
-                let res = db::postgres::execute_query_with_schema_and_max_rows_and_cancel(
+            let uses_explicit_tx = statements.len() > 1
+                && statements.iter().any(|stmt| crate::sql::statement_opens_explicit_transaction(stmt));
+            if uses_explicit_tx {
+                Ok(db::postgres::execute_multi_queries_on_single_connection(
                     &p,
-                    schema.as_deref().unwrap_or("public"),
-                    stmt,
+                    schema.as_deref(),
+                    statements,
                     options.max_rows,
-                    cancel_token.clone(),
-                    budget.clone(),
-                    cancel_context.clone(),
-                    false,
-                    false,
-                    None,
+                    cancel_token,
+                    budget,
+                    cancel_context,
+                    prefer_text_protocol,
                 )
-                .await;
-                match res {
-                    Ok(r) => results.push(ExecuteMultiResult::success_with_index(r, i)),
-                    Err(err) => {
-                        return (results, Some(err));
+                .await)
+            } else {
+                let mut results = Vec::new();
+                let mut failure = None;
+                for (i, stmt) in statements.iter().enumerate() {
+                    let stmt_started = std::time::Instant::now();
+                    let res = db::postgres::execute_query_with_schema_and_max_rows_and_cancel(
+                        &p,
+                        schema.as_deref().unwrap_or("public"),
+                        stmt,
+                        options.max_rows,
+                        cancel_token.clone(),
+                        budget.clone(),
+                        cancel_context.clone(),
+                        prefer_text_protocol,
+                        false,
+                        None,
+                    )
+                    .await;
+                    match res {
+                        Ok(r) => results.push(ExecuteMultiResult::success_with_index(r, i)),
+                        Err(err) => {
+                            failure = Some((err, stmt_started.elapsed().as_millis()));
+                            break;
+                        }
                     }
                 }
+                Ok((results, failure))
             }
-            Ok((results, None))
         }
         PoolKind::ExternalDriver { config, session, .. } => {
             let config = config.clone();
             let session = session.clone();
             drop(connections);
             let mut results = Vec::new();
+            let mut in_explicit_tx = false;
+            let mut failure = None;
             for (i, stmt) in statements.iter().enumerate() {
-                let params = external_driver_query_params(config.as_ref(), database, schema, stmt, options.max_rows);
+                let stmt_started = std::time::Instant::now();
+                let opens_tx = crate::sql::statement_opens_explicit_transaction(stmt);
+                let closes_tx = crate::sql::statement_closes_explicit_transaction(stmt);
+                // Avoid re-applying search_path inside an open transaction so
+                // user `SET LOCAL search_path` stays intact.
+                let stmt_schema = if in_explicit_tx { None } else { schema };
+                let params =
+                    external_driver_query_params(config.as_ref(), database, stmt_schema, stmt, options.max_rows);
                 let res = session.invoke::<db::QueryResult>("executeQuery", params).await;
                 match res {
-                    Ok(r) => results.push(ExecuteMultiResult::success_with_index(r, i)),
+                    Ok(r) => {
+                        if opens_tx {
+                            in_explicit_tx = true;
+                        } else if closes_tx {
+                            in_explicit_tx = false;
+                        }
+                        results.push(ExecuteMultiResult::success_with_index(r, i));
+                    }
                     Err(e) => {
-                        return (results, Some(e));
+                        let elapsed_ms = stmt_started.elapsed().as_millis();
+                        if in_explicit_tx || opens_tx || db::postgres::is_aborted_transaction_error(&e) {
+                            let rb_params =
+                                external_driver_query_params(config.as_ref(), database, None, "ROLLBACK", Some(1));
+                            if let Err(rb_err) = session
+                                .invoke_with_timeout::<db::QueryResult>(
+                                    "executeQuery",
+                                    rb_params,
+                                    Some(std::time::Duration::from_secs(5)),
+                                )
+                                .await
+                            {
+                                log::warn!(
+                                    "[query] failed to rollback aborted external driver transaction on '{pool_key}' ({rb_err}); discarding pool"
+                                );
+                                state.remove_pool_by_key(&pool_key).await;
+                            }
+                        }
+                        failure = Some((e, elapsed_ms));
+                        break;
                     }
                 }
             }
-            Ok((results, None))
+            Ok((results, failure))
         }
     };
 
     match outcome {
         Ok((results, failure)) => {
-            if let Some(err) = failure.as_deref() {
+            if let Some((ref err, _)) = failure {
                 if pool_uses_external_driver(state, &pool_key).await && is_external_driver_connection_error(err) {
                     log::warn!(
                         "[query] discarding stale external driver pool '{pool_key}' after connection error: {err}"
@@ -1142,7 +1248,7 @@ async fn execute_multi_statements_once(
             }
             (results, failure)
         }
-        Err(err) => (Vec::new(), Some(err.into_legacy_string())),
+        Err(err) => (Vec::new(), Some((err.into_legacy_string(), 0))),
     }
 }
 
@@ -1956,5 +2062,22 @@ mod tests {
         let syntax = QueryExecutionError::Sql("syntax error at or near \"SELEC\"".to_string());
         assert!(!should_retry_with_fresh_pool(Some(DatabaseType::Opengauss), true, &syntax));
         assert!(!should_retry_with_fresh_pool(Some(DatabaseType::Jdbc), true, &syntax));
+    }
+
+    #[test]
+    fn error_query_result_with_elapsed_preserves_measured_duration() {
+        let result = error_query_result_with_elapsed("boom".to_string(), 47);
+        assert_eq!(result.execution_time_ms, 47);
+        assert_eq!(result.columns, vec!["Error".to_string()]);
+        assert_eq!(result.rows, vec![vec![serde_json::Value::String("boom".to_string())]]);
+    }
+
+    #[test]
+    fn detects_aborted_transaction_errors() {
+        assert!(db::postgres::is_aborted_transaction_error(
+            "ERROR: current transaction is aborted, commands ignored until end of transaction block"
+        ));
+        assert!(db::postgres::is_aborted_transaction_error("SQLSTATE 25P02"));
+        assert!(!db::postgres::is_aborted_transaction_error("ERROR: invalid input syntax for integer"));
     }
 }

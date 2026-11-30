@@ -230,6 +230,69 @@ END;`;
   it("separates the issue #4573 openGauss procedure from following statements", () => {
     expect(rangeSqlTexts(splitSqlStatementRanges(gaussDbIssue4573Script, "opengauss"))).toEqual([gaussDbIssue4573Script.slice(0, gaussDbIssue4573Script.indexOf("\n\nSELECT 1")), "SELECT 1 AS after_procedure", "SELECT 2 AS final_statement"]);
   });
+
+  it("splits top-level openGauss transaction BEGIN scripts with CASE expressions instead of merging as PL/SQL", () => {
+    const script = [
+      "-- header comment",
+      "BEGIN;",
+      "SET LOCAL lock_timeout = '5s';",
+      "SELECT 1 / CASE WHEN 1 = 1 THEN 1 ELSE 0 END;",
+      "CREATE SCHEMA IF NOT EXISTS app_demo;",
+      "CREATE TABLE IF NOT EXISTS app_demo.t1 (id INT);",
+      "WITH checks AS (SELECT CASE WHEN 1 = 1 THEN 'ok' END AS c1, CASE WHEN 2 = 2 THEN 'ok' END AS c2) SELECT * FROM checks;",
+      "SELECT 1 / CASE WHEN 2 = 2 THEN 1 ELSE 0 END;",
+      "COMMIT;",
+    ].join("\n");
+
+    const ranges = splitSqlStatementRanges(script, "opengauss");
+    expect(rangeSqlTexts(ranges)).toEqual([
+      "BEGIN",
+      "SET LOCAL lock_timeout = '5s'",
+      "SELECT 1 / CASE WHEN 1 = 1 THEN 1 ELSE 0 END",
+      "CREATE SCHEMA IF NOT EXISTS app_demo",
+      "CREATE TABLE IF NOT EXISTS app_demo.t1 (id INT)",
+      "WITH checks AS (SELECT CASE WHEN 1 = 1 THEN 'ok' END AS c1, CASE WHEN 2 = 2 THEN 'ok' END AS c2) SELECT * FROM checks",
+      "SELECT 1 / CASE WHEN 2 = 2 THEN 1 ELSE 0 END",
+      "COMMIT",
+    ]);
+  });
+
+  it("splits all PG/openGauss transaction BEGIN modifier forms cleanly", () => {
+    const script = ["BEGIN TRANSACTION;", "SELECT 1;", "COMMIT;", "BEGIN WORK;", "SELECT 2;", "COMMIT;", "BEGIN ISOLATION LEVEL READ COMMITTED;", "SELECT 3;", "COMMIT;", "BEGIN READ ONLY;", "SELECT 4;", "COMMIT;", "BEGIN NOT DEFERRABLE;", "SELECT 5;", "COMMIT;"].join("\n");
+
+    expect(rangeSqlTexts(splitSqlStatementRanges(script, "opengauss"))).toEqual([
+      "BEGIN TRANSACTION",
+      "SELECT 1",
+      "COMMIT",
+      "BEGIN WORK",
+      "SELECT 2",
+      "COMMIT",
+      "BEGIN ISOLATION LEVEL READ COMMITTED",
+      "SELECT 3",
+      "COMMIT",
+      "BEGIN READ ONLY",
+      "SELECT 4",
+      "COMMIT",
+      "BEGIN NOT DEFERRABLE",
+      "SELECT 5",
+      "COMMIT",
+    ]);
+  });
+
+  it("keeps genuine openGauss anonymous PL/SQL blocks intact even with adjacent CASE expressions and DDL IF NOT EXISTS", () => {
+    const block = [
+      "BEGIN",
+      "  CREATE TABLE IF NOT EXISTS tmp_demo (id INT);",
+      "  IF EXISTS (SELECT 1 FROM tmp_demo) THEN",
+      "    RAISE NOTICE '%', (SELECT CASE WHEN 1 = 1 THEN 'a' END || CASE WHEN 2 = 2 THEN 'b' END);",
+      "  END IF;",
+      "  PERFORM CASE WHEN 1 = 1 THEN 1 END, CASE WHEN 2 = 2 THEN 2 END;",
+      "END;",
+    ].join("\n");
+    const script = `${block}\nSELECT 1;`;
+
+    expect(rangeSqlTexts(splitSqlStatementRanges(script, "opengauss"))).toEqual([block, "SELECT 1"]);
+  });
 });
 
 describe("statementRangeAtCursor", () => {

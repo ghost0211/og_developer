@@ -1249,6 +1249,10 @@ export const useQueryStore = defineStore("query", () => {
     const normalizedPath = normalizeExternalSqlPath(path);
     const existing = tabs.value.find((tab) => tab.mode === "query" && tab.externalSqlPath && normalizeExternalSqlPath(tab.externalSqlPath) === normalizedPath);
     if (existing) {
+      if (existing.sql === existing.originalSql && existing.sql !== sql) {
+        existing.sql = sql;
+        existing.originalSql = sql;
+      }
       switchTab(existing.id);
       return existing.id;
     }

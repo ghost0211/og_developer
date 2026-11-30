@@ -4238,6 +4238,11 @@ fn mark_postgres_client_single_schema_search_path(client: &deadpool_postgres::Cl
     clients.insert(key, Arc::downgrade(statement_cache));
 }
 
+pub(crate) fn is_aborted_transaction_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("25p02") || lower.contains("current transaction is aborted")
+}
+
 pub(crate) async fn set_postgres_search_path(
     client: &deadpool_postgres::Client,
     schema: &str,
@@ -4245,17 +4250,32 @@ pub(crate) async fn set_postgres_search_path(
     timeout_duration: Duration,
 ) -> Result<u64, String> {
     if postgres_client_uses_single_schema_search_path(client) {
-        return execute_postgres_infra_statement(
-            client,
-            &postgres_set_single_schema_search_path_sql(schema, context),
-            timeout_duration,
-            "schema.set",
-        )
-        .await;
+        let single_sql = postgres_set_single_schema_search_path_sql(schema, context);
+        return match execute_postgres_infra_statement(client, &single_sql, timeout_duration, "schema.set").await {
+            Ok(affected) => Ok(affected),
+            Err(err) if is_aborted_transaction_error(&err) => {
+                log::warn!("[postgres][schema.set:aborted] rolling back aborted transaction before retry: {err}");
+                let _ = execute_postgres_infra_statement(client, "ROLLBACK", timeout_duration, "transaction.rollback")
+                    .await;
+                execute_postgres_infra_statement(client, &single_sql, timeout_duration, "schema.set").await
+            }
+            Err(err) => Err(err),
+        };
     }
 
     let primary_sql = postgres_set_search_path_sql(schema, context);
-    match execute_postgres_infra_statement(client, &primary_sql, timeout_duration, "schema.set").await {
+    let primary_outcome =
+        match execute_postgres_infra_statement(client, &primary_sql, timeout_duration, "schema.set").await {
+            Ok(affected) => Ok(affected),
+            Err(err) if is_aborted_transaction_error(&err) => {
+                log::warn!("[postgres][schema.set:aborted] rolling back aborted transaction before retry: {err}");
+                let _ = execute_postgres_infra_statement(client, "ROLLBACK", timeout_duration, "transaction.rollback")
+                    .await;
+                execute_postgres_infra_statement(client, &primary_sql, timeout_duration, "schema.set").await
+            }
+            Err(err) => Err(err),
+        };
+    match primary_outcome {
         Ok(affected) => Ok(affected),
         Err(primary_error) if postgres_requires_single_schema_search_path(&primary_error) => {
             mark_postgres_client_single_schema_search_path(client);
@@ -4441,11 +4461,20 @@ pub async fn execute_query_with_max_rows_and_cancel(
         budget.cancel_timeout,
         execute_query_with_max_rows_inner(&client, sql, max_rows, prefer_text_protocol),
     );
-    if capture_gms_output || notice_receiver.is_some() {
+    let outcome = if capture_gms_output || notice_receiver.is_some() {
         run_with_server_output_capture(&client, sql, query, capture_gms_output, notice_receiver).await
     } else {
         query.await
+    };
+    if let Err(ref err) = outcome {
+        if is_aborted_transaction_error(err) {
+            log::warn!("[postgres][execute:aborted] rolling back aborted transaction on pooled connection: {err}");
+            let _ =
+                execute_postgres_infra_statement(&client, "ROLLBACK", budget.cleanup_timeout, "transaction.rollback")
+                    .await;
+        }
     }
+    outcome
 }
 
 fn postgres_read_only_transaction_setup(schema: Option<&str>) -> Vec<(String, &'static str)> {
@@ -4760,6 +4789,90 @@ pub async fn execute_query_with_schema_and_max_rows_and_cancel(
     merge_postgres_query_and_reset_result(result, reset_result)
 }
 
+pub async fn execute_multi_queries_on_single_connection(
+    pool: &Pool,
+    schema: Option<&str>,
+    statements: &[String],
+    max_rows: Option<usize>,
+    cancel_token: Option<CancellationToken>,
+    budget: DbOperationBudget,
+    cancel_context: Option<PostgresCancelContext>,
+    prefer_text_protocol: bool,
+) -> (Vec<crate::query::ExecuteMultiResult>, Option<(String, u128)>) {
+    let start = Instant::now();
+    let client = match checkout_postgres_client(pool, cancel_token.as_ref(), budget.checkout_timeout).await {
+        Ok(client) => client,
+        Err(err) => return (Vec::new(), Some((err, start.elapsed().as_millis()))),
+    };
+
+    let active_schema = schema.map(str::trim).filter(|s| !s.is_empty());
+    let mut schema_applied = false;
+    if let Some(s) = active_schema {
+        if let Err(err) =
+            set_postgres_search_path(&client, s, PostgresSearchPathContext::Query, budget.recycle_timeout).await
+        {
+            return (Vec::new(), Some((err, start.elapsed().as_millis())));
+        }
+        schema_applied = true;
+    }
+
+    let mut results = Vec::with_capacity(statements.len());
+    let mut in_explicit_tx = false;
+    let mut failure: Option<(String, u128)> = None;
+
+    for (i, stmt) in statements.iter().enumerate() {
+        let stmt_started = Instant::now();
+        let opens_tx = crate::sql::statement_opens_explicit_transaction(stmt);
+        let closes_tx = crate::sql::statement_closes_explicit_transaction(stmt);
+        let pg_cancel_token = client.cancel_token();
+        let res = wait_postgres_query(
+            pg_cancel_token,
+            cancel_context.clone(),
+            cancel_token.clone(),
+            budget.query_timeout,
+            budget.cancel_timeout,
+            execute_query_with_max_rows_inner(&client, stmt, max_rows, prefer_text_protocol),
+        )
+        .await;
+        match res {
+            Ok(r) => {
+                clear_postgres_caches_after_ddl(pool, Some(&client), stmt);
+                if opens_tx {
+                    in_explicit_tx = true;
+                } else if closes_tx {
+                    in_explicit_tx = false;
+                }
+                results.push(crate::query::ExecuteMultiResult::success_with_index(r, i));
+            }
+            Err(err) => {
+                let elapsed_ms = stmt_started.elapsed().as_millis();
+                if in_explicit_tx || opens_tx || is_aborted_transaction_error(&err) {
+                    log::warn!(
+                        "[postgres][execute_multi:aborted] rolling back failed explicit transaction at stmt #{}: {err}",
+                        i + 1
+                    );
+                    let _ = execute_postgres_infra_statement(
+                        &client,
+                        "ROLLBACK",
+                        budget.cleanup_timeout,
+                        "transaction.rollback",
+                    )
+                    .await;
+                    in_explicit_tx = false;
+                }
+                failure = Some((err, elapsed_ms));
+                break;
+            }
+        }
+    }
+
+    if schema_applied && !in_explicit_tx {
+        let _ = reset_postgres_search_path(&client, budget.cleanup_timeout, start).await;
+    }
+
+    (results, failure)
+}
+
 async fn reset_postgres_search_path(
     client: &deadpool_postgres::Client,
     timeout_duration: Duration,
@@ -4774,6 +4887,21 @@ async fn reset_postgres_search_path(
                 start.elapsed().as_millis()
             );
             Ok(())
+        }
+        Err(err) if is_aborted_transaction_error(&err) => {
+            log::warn!(
+                "[postgres][execute_with_schema:reset-search-path:aborted] rolling back aborted transaction before retry; elapsed_ms={} total_ms={} error={}",
+                reset_start.elapsed().as_millis(),
+                start.elapsed().as_millis(),
+                err
+            );
+            let _ =
+                execute_postgres_infra_statement(client, "ROLLBACK", timeout_duration, "transaction.rollback").await;
+            match execute_postgres_infra_statement(client, "RESET search_path", timeout_duration, "schema.reset").await
+            {
+                Ok(_) => Ok(()),
+                Err(retry_err) => Err(postgres_schema_reset_cleanup_error(retry_err)),
+            }
         }
         Err(err) => {
             log::warn!(

@@ -2006,6 +2006,34 @@ fn first_executable_sql_token_with_options(sql: &str, options: SqlParsingOptions
     (i > start).then_some(&sql[start..i])
 }
 
+pub(crate) fn statement_opens_explicit_transaction(sql: &str) -> bool {
+    let tokens = oracle_plsql_tokens(sql);
+    match tokens.as_slice() {
+        [first] if first.is_word("BEGIN") => true,
+        [first, second, ..] if first.is_word("BEGIN") && OraclePlSqlBlock::is_transaction_begin_tail(second) => true,
+        [first, second, ..] if first.is_word("START") && second.is_word("TRANSACTION") => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn statement_closes_explicit_transaction(sql: &str) -> bool {
+    let tokens = oracle_plsql_tokens(sql);
+    match tokens.as_slice() {
+        [first, rest @ ..] if first.is_word("ROLLBACK") => {
+            // `ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] sp` stays inside the transaction.
+            !rest.iter().take(2).any(|token| token.is_word("TO"))
+        }
+        [first, ..] if first.is_any_word(&["COMMIT", "ABORT"]) => true,
+        [first] if first.is_word("END") => true,
+        [first, second, ..]
+            if first.is_word("END") && (second.is_semicolon() || second.is_any_word(&["TRANSACTION", "WORK"])) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn starts_with_oracle_plsql_block(sql: &str) -> bool {
     OraclePlSqlBlock::parse(sql).starts_block()
 }
@@ -2058,7 +2086,7 @@ impl HanaDoBlock {
 
         for (index, token) in self.tokens.iter().enumerate() {
             if token.is_word("BEGIN") {
-                if previous_word_token(&self.tokens, index).is_some_and(|previous| previous == "END") {
+                if adjacent_word_token(&self.tokens, index.checked_sub(1)) == Some("END") {
                     continue;
                 }
                 stack.push("BLOCK".to_string());
@@ -2066,13 +2094,13 @@ impl HanaDoBlock {
                 continue;
             }
             if token.is_any_word(&["IF", "FOR", "WHILE", "CASE"]) {
-                if previous_word_token(&self.tokens, index).is_none_or(|previous| previous != "END") {
+                if adjacent_word_token(&self.tokens, index.checked_sub(1)) != Some("END") {
                     stack.push(token.as_word().unwrap_or("BLOCK").to_string());
                 }
                 continue;
             }
             if token.is_word("END") {
-                let next = next_word_token(&self.tokens, index);
+                let next = adjacent_word_token(&self.tokens, Some(index + 1));
                 let top = stack.last().map(|value| value.as_str());
                 let target = match next {
                     Some(keyword @ ("IF" | "FOR" | "WHILE")) => keyword,
@@ -2097,6 +2125,7 @@ struct OraclePlSqlBlock {
 enum OraclePlSqlToken {
     Word(String),
     Semicolon,
+    Punct,
 }
 
 impl OraclePlSqlBlock {
@@ -2132,22 +2161,28 @@ impl OraclePlSqlBlock {
         let mut complete = false;
 
         for (index, token) in self.tokens.iter().enumerate() {
-            if token.is_semicolon() {
+            if !matches!(token, OraclePlSqlToken::Word(_)) {
                 continue;
             }
 
             if token.is_word("BEGIN") {
+                if adjacent_word_token(&self.tokens, index.checked_sub(1)) == Some("END")
+                    || self.tokens.get(index + 1).is_some_and(Self::is_transaction_begin_tail)
+                {
+                    continue;
+                }
                 scopes.push(OraclePlSqlScope::Block);
                 saw_begin = true;
                 complete = false;
             } else if token.is_word("CASE") {
                 // Both CASE expressions and CASE statements own an END.
-                // The CASE token that follows END CASE is a suffix, not a scope start.
-                if previous_word_token(&self.tokens, index) != Some("END") {
+                // Only a CASE token immediately following END (`END CASE`) is a
+                // suffix; punctuation like `,` or `/` separates adjacent CASE expressions.
+                if adjacent_word_token(&self.tokens, index.checked_sub(1)) != Some("END") {
                     scopes.push(OraclePlSqlScope::Case);
                 }
             } else if token.is_word("END") {
-                let next = self.tokens.get(index + 1).and_then(OraclePlSqlToken::as_word);
+                let next = adjacent_word_token(&self.tokens, Some(index + 1));
                 if matches!(next, Some("IF" | "LOOP")) {
                     continue;
                 }
@@ -2214,7 +2249,7 @@ impl OraclePlSqlBlock {
     }
 
     fn is_transaction_begin_tail(token: &OraclePlSqlToken) -> bool {
-        token.is_semicolon() || token.is_any_word(&["TRANSACTION", "WORK"])
+        token.is_semicolon() || token.is_any_word(&["TRANSACTION", "WORK", "ISOLATION", "READ", "DEFERRABLE", "NOT"])
     }
 }
 
@@ -2238,9 +2273,10 @@ impl OraclePlSqlToken {
 
     fn from_sqlparser_token(token: Token) -> Option<Self> {
         match token {
+            Token::Whitespace(_) => None,
             Token::Word(word) if word.quote_style.is_none() => Some(Self::Word(word.value.to_ascii_uppercase())),
             Token::SemiColon => Some(Self::Semicolon),
-            _ => None,
+            _ => Some(Self::Punct),
         }
     }
 
@@ -2251,7 +2287,7 @@ impl OraclePlSqlToken {
     fn as_word(&self) -> Option<&str> {
         match self {
             Self::Word(value) => Some(value),
-            Self::Semicolon => None,
+            Self::Semicolon | Self::Punct => None,
         }
     }
 
@@ -2264,16 +2300,12 @@ impl OraclePlSqlToken {
     }
 }
 
-fn previous_word_token(tokens: &[OraclePlSqlToken], index: usize) -> Option<&str> {
-    tokens[..index].iter().rev().find_map(OraclePlSqlToken::as_word)
-}
-
-fn next_word_token(tokens: &[OraclePlSqlToken], index: usize) -> Option<&str> {
-    tokens[index + 1..].iter().find_map(OraclePlSqlToken::as_word)
+fn adjacent_word_token(tokens: &[OraclePlSqlToken], index: Option<usize>) -> Option<&str> {
+    index.and_then(|idx| tokens.get(idx)).and_then(OraclePlSqlToken::as_word)
 }
 
 fn oracle_plsql_tokens(sql: &str) -> Vec<OraclePlSqlToken> {
-    if !sql.contains('；') {
+    if !sql.contains('；') && !sql.contains('$') {
         let dialect = OracleDialect {};
         if let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() {
             return tokens.into_iter().filter_map(OraclePlSqlToken::from_sqlparser_token).collect();
@@ -2285,75 +2317,112 @@ fn oracle_plsql_tokens(sql: &str) -> Vec<OraclePlSqlToken> {
 
 fn oracle_plsql_tokens_fallback(sql: &str) -> Vec<OraclePlSqlToken> {
     let mut tokens = Vec::new();
-    let mut iter = sql.char_indices().peekable();
+    let mut i = 0;
 
-    while let Some((_, ch)) = iter.next() {
+    while i < sql.len() {
+        let ch = next_char(sql, i);
+        let next = next_char_at(sql, i + ch.len_utf8());
+
         if ch.is_whitespace() {
+            i += ch.len_utf8();
             continue;
         }
 
-        if ch == '-' && iter.peek().is_some_and(|(_, next)| *next == '-') {
-            iter.next();
-            for (_, comment_ch) in iter.by_ref() {
-                if comment_ch == '\n' {
+        if ch == '-' && next == Some('-') {
+            i += 2;
+            while i < sql.len() {
+                let c = next_char(sql, i);
+                i += c.len_utf8();
+                if c == '\n' {
                     break;
                 }
             }
             continue;
         }
 
-        if ch == '/' && iter.peek().is_some_and(|(_, next)| *next == '*') {
-            iter.next();
-            let mut previous = '\0';
-            for (_, comment_ch) in iter.by_ref() {
-                if previous == '*' && comment_ch == '/' {
+        if ch == '/' && next == Some('*') {
+            i += 2;
+            while i < sql.len() {
+                let c = next_char(sql, i);
+                if c == '*' && next_char_at(sql, i + 1) == Some('/') {
+                    i += 2;
                     break;
                 }
-                previous = comment_ch;
+                i += c.len_utf8();
             }
             continue;
         }
 
         if ch == '\'' {
-            while let Some((_, quote_ch)) = iter.next() {
-                if quote_ch == '\'' {
-                    if iter.peek().is_some_and(|(_, next)| *next == '\'') {
-                        iter.next();
+            i += 1;
+            while i < sql.len() {
+                let c = next_char(sql, i);
+                i += c.len_utf8();
+                if c == '\'' {
+                    if next_char_at(sql, i) == Some('\'') {
+                        i += 1;
                     } else {
                         break;
                     }
                 }
             }
+            tokens.push(OraclePlSqlToken::Punct);
             continue;
         }
 
         if ch == '"' {
-            for (_, ident_ch) in iter.by_ref() {
-                if ident_ch == '"' {
-                    break;
+            i += 1;
+            while i < sql.len() {
+                let c = next_char(sql, i);
+                i += c.len_utf8();
+                if c == '"' {
+                    if next_char_at(sql, i) == Some('"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
+            tokens.push(OraclePlSqlToken::Punct);
+            continue;
+        }
+
+        if let Some(tag) = dollar_quote_tag_at_str(sql, i) {
+            i += tag.len();
+            if let Some(close_rel) = sql[i..].find(&tag) {
+                i += close_rel + tag.len();
+            } else {
+                i = sql.len();
+            }
+            tokens.push(OraclePlSqlToken::Punct);
             continue;
         }
 
         if ch == ';' || ch == '；' {
             tokens.push(OraclePlSqlToken::Semicolon);
+            i += ch.len_utf8();
             continue;
         }
 
         if ch.is_ascii_alphabetic() || ch == '_' {
             let mut token = String::new();
             token.push(ch.to_ascii_uppercase());
-            while let Some((_, next)) = iter.peek().copied() {
-                if next.is_ascii_alphanumeric() || next == '_' || next == '$' || next == '#' {
-                    token.push(next.to_ascii_uppercase());
-                    iter.next();
+            i += ch.len_utf8();
+            while i < sql.len() {
+                let c = next_char(sql, i);
+                if c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '#' {
+                    token.push(c.to_ascii_uppercase());
+                    i += c.len_utf8();
                 } else {
                     break;
                 }
             }
             tokens.push(OraclePlSqlToken::word(token));
+            continue;
         }
+
+        tokens.push(OraclePlSqlToken::Punct);
+        i += ch.len_utf8();
     }
 
     tokens
@@ -2561,5 +2630,75 @@ mod tests {
         let sql = "SELECT '中；文'；\nSELECT 200；";
         let cursor = sql.encode_utf16().count() - 2;
         assert_eq!(find_statement_at_cursor_for_database(sql, cursor, DatabaseType::OpenGauss), "SELECT 200");
+    }
+
+    #[test]
+    fn splits_opengauss_transaction_script_with_begin_modifiers_and_case_expressions() {
+        let script = "\
+-- header
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SELECT 1 / CASE WHEN 1 = 1 THEN 1 ELSE 0 END;
+CREATE SCHEMA IF NOT EXISTS app_demo;
+WITH checks AS (SELECT CASE WHEN 1 = 1 THEN 'ok' END AS c1, CASE WHEN 2 = 2 THEN 'ok' END AS c2) SELECT * FROM checks;
+COMMIT;
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT 2;
+COMMIT;
+BEGIN READ WRITE;
+SELECT 3;
+COMMIT;
+BEGIN NOT DEFERRABLE;
+SELECT 4;
+COMMIT;";
+        let statements = split_sql_statements_for_database(script, DatabaseType::OpenGauss);
+        assert_eq!(statements.len(), 15, "unexpected split: {statements:?}");
+        assert_eq!(statements[0], "-- header\nBEGIN");
+        assert_eq!(statements[1], "SET LOCAL lock_timeout = '5s'");
+        assert_eq!(statements[5], "COMMIT");
+        assert_eq!(statements[6], "BEGIN ISOLATION LEVEL READ COMMITTED");
+        assert_eq!(statements[9], "BEGIN READ WRITE");
+        assert_eq!(statements[12], "BEGIN NOT DEFERRABLE");
+        assert_eq!(statements[14], "COMMIT");
+    }
+
+    #[test]
+    fn keeps_opengauss_plsql_block_with_adjacent_case_expressions_intact() {
+        let script = "\
+BEGIN
+  PERFORM CASE WHEN 1 = 1 THEN 1 END, CASE WHEN 2 = 2 THEN 2 END;
+  PERFORM CASE WHEN 1 = 1 THEN 1 END / CASE WHEN 2 = 2 THEN 2 END;
+  EXECUTE $$ SELECT CASE WHEN 1 = 1 THEN 1 END $$;
+END;
+SELECT 1;";
+        let statements = split_sql_statements_for_database(script, DatabaseType::OpenGauss);
+        assert_eq!(statements.len(), 2, "unexpected split: {statements:?}");
+        assert!(statements[0].starts_with("BEGIN"));
+        assert!(statements[0].ends_with("END;"));
+        assert_eq!(statements[1], "SELECT 1");
+    }
+
+    #[test]
+    fn classifies_explicit_transaction_boundaries() {
+        assert!(statement_opens_explicit_transaction("BEGIN"));
+        assert!(statement_opens_explicit_transaction("-- c\nBEGIN;"));
+        assert!(statement_opens_explicit_transaction("BEGIN TRANSACTION;"));
+        assert!(statement_opens_explicit_transaction("BEGIN WORK;"));
+        assert!(statement_opens_explicit_transaction("BEGIN ISOLATION LEVEL SERIALIZABLE;"));
+        assert!(statement_opens_explicit_transaction("BEGIN READ ONLY;"));
+        assert!(statement_opens_explicit_transaction("BEGIN NOT DEFERRABLE;"));
+        assert!(statement_opens_explicit_transaction("START TRANSACTION;"));
+        assert!(!statement_opens_explicit_transaction("BEGIN\n  RAISE NOTICE 'hi';\nEND;"));
+        assert!(!statement_opens_explicit_transaction("DECLARE x int; BEGIN NULL; END;"));
+        assert!(!statement_opens_explicit_transaction("SELECT 1"));
+
+        assert!(statement_closes_explicit_transaction("COMMIT;"));
+        assert!(statement_closes_explicit_transaction("ROLLBACK;"));
+        assert!(statement_closes_explicit_transaction("ABORT TRANSACTION;"));
+        assert!(statement_closes_explicit_transaction("END;"));
+        assert!(statement_closes_explicit_transaction("END TRANSACTION;"));
+        assert!(!statement_closes_explicit_transaction("ROLLBACK TO SAVEPOINT sp1;"));
+        assert!(!statement_closes_explicit_transaction("ROLLBACK WORK TO sp1;"));
+        assert!(!statement_closes_explicit_transaction("SELECT 1;"));
     }
 }

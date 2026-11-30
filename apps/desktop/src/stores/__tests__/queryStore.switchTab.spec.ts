@@ -132,4 +132,22 @@ describe("queryStore switchTab", () => {
     queryStore.updateDataGridHiddenColumnKeys(tabId, []);
     expect(tab.result.local_hidden_column_keys).toBeUndefined();
   });
+
+  it("refreshes unmodified external SQL tab content on reopen while preserving dirty edits", () => {
+    const queryStore = useQueryStore();
+    const tabId = queryStore.openExternalSqlFile("og-1", "app", "C:/scripts/init.sql", "SELECT 'v1';");
+    const tab = queryStore.tabs.find((item) => item.id === tabId)!;
+
+    // Re-dropping updated disk content refreshes an unmodified tab.
+    const reopenedId = queryStore.openExternalSqlFile("og-1", "app", "C:/scripts/init.sql", "SELECT 'v2';");
+    expect(reopenedId).toBe(tabId);
+    expect(tab.sql).toBe("SELECT 'v2';");
+    expect(tab.originalSql).toBe("SELECT 'v2';");
+
+    // Local unsaved edits are preserved when reopening the same path.
+    tab.sql = "SELECT 'unsaved';";
+    queryStore.openExternalSqlFile("og-1", "app", "C:/scripts/init.sql", "SELECT 'v3';");
+    expect(tab.sql).toBe("SELECT 'unsaved';");
+    expect(tab.originalSql).toBe("SELECT 'v2';");
+  });
 });
