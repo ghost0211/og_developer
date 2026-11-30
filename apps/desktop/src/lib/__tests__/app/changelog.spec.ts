@@ -20,12 +20,12 @@ describe("changelog & release notes helpers", () => {
     expect(changelogLangFromLocale("en-US")).toBe("en");
   });
 
-  it("includes curated bilingual bundled releases starting at v0.3.6", () => {
+  it("includes curated bilingual bundled releases starting at v0.3.7", () => {
     const cn = getBundledChangelogReleases("cn");
     const en = getBundledChangelogReleases("en");
-    expect(cn[0]?.tag).toBe("v0.3.6");
-    expect(en[0]?.tag).toBe("v0.3.6");
-    expect(cn.length).toBeGreaterThanOrEqual(10);
+    expect(cn[0]?.tag).toBe("v0.3.7");
+    expect(en[0]?.tag).toBe("v0.3.7");
+    expect(cn.length).toBeGreaterThanOrEqual(11);
     expect(en.length).toBe(cn.length);
   });
 
@@ -34,13 +34,13 @@ describe("changelog & release notes helpers", () => {
     const merged = mergeChangelogReleases(
       [
         {
-          tag: "0.3.7",
-          name: "OG Developer v0.3.7",
+          tag: "0.3.8",
+          name: "OG Developer v0.3.8",
           date: "2026-12-01",
           sections: [{ type: "added", title: "Added", items: [{ title: "Online Feature", desc: "Fetched remotely" }] }],
         },
         {
-          tag: "v0.3.6",
+          tag: "v0.3.7",
           name: "Remote placeholder",
           date: "2026-11-30",
           sections: [],
@@ -49,8 +49,8 @@ describe("changelog & release notes helpers", () => {
       bundled,
     );
 
-    expect(merged[0]?.tag).toBe("v0.3.7");
-    expect(merged[1]?.tag).toBe("v0.3.6");
+    expect(merged[0]?.tag).toBe("v0.3.8");
+    expect(merged[1]?.tag).toBe("v0.3.7");
     expect(merged[1]?.sections.length).toBeGreaterThan(0);
     expect(compareReleaseTagDesc("v0.3.10", "v0.3.4")).toBeLessThan(0);
   });
@@ -60,7 +60,7 @@ describe("changelog & release notes helpers", () => {
     const result = await fetchChangelog("cn", { force: true });
 
     expect(result.fromRemote).toBe(false);
-    expect(result.releases[0]?.tag).toBe("v0.3.6");
+    expect(result.releases[0]?.tag).toBe("v0.3.7");
   });
 
   it("merges remote releases when backend succeeds", async () => {

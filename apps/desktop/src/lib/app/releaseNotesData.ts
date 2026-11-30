@@ -2,6 +2,23 @@ import type { ChangelogLang, ChangelogRelease } from "@/lib/app/changelog";
 
 const BUNDLED_RELEASES_CN: ChangelogRelease[] = [
   {
+    tag: "v0.3.7",
+    name: "OG Developer v0.3.7",
+    date: "2026-11-30",
+    sections: [
+      {
+        type: "fixed",
+        title: "问题修复",
+        items: [
+          {
+            title: "修复连接数据库后丢失其余已保存连接配置",
+            desc: "修复桌面端连接单个数据库时误全量覆盖连接表导致重启或更新后只剩最后一个连接的问题，并恢复连接尝试防覆盖与保活机制",
+          },
+        ],
+      },
+    ],
+  },
+  {
     tag: "v0.3.6",
     name: "OG Developer v0.3.6",
     date: "2026-11-30",
@@ -226,6 +243,23 @@ const BUNDLED_RELEASES_CN: ChangelogRelease[] = [
 ];
 
 const BUNDLED_RELEASES_EN: ChangelogRelease[] = [
+  {
+    tag: "v0.3.7",
+    name: "OG Developer v0.3.7",
+    date: "2026-11-30",
+    sections: [
+      {
+        type: "fixed",
+        title: "Fixed",
+        items: [
+          {
+            title: "Prevent losing other saved connections on connect",
+            desc: "Fixed a bug where connecting to a database in the desktop app overwrote the saved connections table with only that single connection, causing other saved connections and credentials to disappear after restart or update",
+          },
+        ],
+      },
+    ],
+  },
   {
     tag: "v0.3.6",
     name: "OG Developer v0.3.6",
