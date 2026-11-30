@@ -1108,6 +1108,8 @@ async fn recover_external_driver_aborted_transaction(state: &AppState, pool_key:
     }
 }
 
+type MultiStatementAttempt = (Vec<ExecuteMultiResult>, Option<(String, u128)>);
+
 async fn execute_multi_statements_once(
     state: &AppState,
     connection_id: &str,
@@ -1117,7 +1119,7 @@ async fn execute_multi_statements_once(
     options: &QueryExecutionOptions,
     statements: &[String],
     db_type: Option<DatabaseType>,
-) -> (Vec<ExecuteMultiResult>, Option<(String, u128)>) {
+) -> MultiStatementAttempt {
     let pool_key = format!("{connection_id}:{database}");
     let pool_db_type = db_type;
     let connections = state.connections.read().await;
@@ -1128,7 +1130,7 @@ async fn execute_multi_statements_once(
         Err(err) => return (Vec::new(), Some((err.into_legacy_string(), 0))),
     };
 
-    let outcome: Result<(Vec<ExecuteMultiResult>, Option<(String, u128)>), QueryExecutionError> = match pool {
+    let outcome: Result<MultiStatementAttempt, QueryExecutionError> = match pool {
         PoolKind::Postgres(p) => {
             let p = p.clone();
             let schema = schema.map(|s| s.to_string());

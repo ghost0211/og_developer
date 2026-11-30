@@ -79,6 +79,7 @@ const emit = defineEmits<{
   "open-guc-parameters": [];
   "open-command-window": [];
   "open-table-import": [];
+  "open-og-package-import": [];
   "open-database-export": [];
   "open-transfer": [];
   "open-sql-file": [];
@@ -269,6 +270,7 @@ const toolbarStyle = computed(() => {
         @open-guc-parameters="emit('open-guc-parameters')"
         @open-command-window="emit('open-command-window')"
         @open-table-import="emit('open-table-import')"
+        @open-og-package-import="emit('open-og-package-import')"
         @open-database-export="emit('open-database-export')"
         @open-transfer="emit('open-transfer')"
         @open-sql-file="emit('open-sql-file')"

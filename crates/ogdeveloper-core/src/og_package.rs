@@ -928,7 +928,7 @@ pub fn rewrite_ddl_schema(ddl: &str, source_schema: &str, target_schema: &str, d
 
 /// Topologically orders tables so parent tables referenced by foreign keys are created/loaded first.
 /// Cycles are broken deterministically in original input order.
-pub fn order_tables_by_foreign_keys<'a>(tables: &'a [OgPackageManifestTable]) -> Vec<&'a OgPackageManifestTable> {
+pub fn order_tables_by_foreign_keys(tables: &[OgPackageManifestTable]) -> Vec<&OgPackageManifestTable> {
     let mut name_to_idx: HashMap<String, usize> = HashMap::new();
     for (idx, table) in tables.iter().enumerate() {
         name_to_idx.insert(table.table_name.to_ascii_lowercase(), idx);
@@ -969,8 +969,8 @@ pub fn order_tables_by_foreign_keys<'a>(tables: &'a [OgPackageManifestTable]) ->
         }
     }
 
-    for idx in 0..n {
-        if !visited[idx] {
+    for (idx, &was_visited) in visited.iter().enumerate() {
+        if !was_visited {
             ordered_indices.push(idx);
         }
     }
@@ -1448,7 +1448,7 @@ async fn query_table_fk_targets(state: &AppState, pool_key: &str, schema: &str, 
 
 enum PackageDataSink<'a, W: Write + Seek> {
     Plain(HashingWriter<&'a mut ZipWriter<W>>),
-    Encrypted(HashingWriter<ChunkedEncryptWriter<&'a mut ZipWriter<W>>>),
+    Encrypted(Box<HashingWriter<ChunkedEncryptWriter<&'a mut ZipWriter<W>>>>),
 }
 
 impl<W: Write + Seek> Write for PackageDataSink<'_, W> {
@@ -1510,7 +1510,9 @@ where
         .map_err(|e| format!("Failed to start data entry '{path}': {e}"))?;
 
     let sink = match crypto {
-        Some(c) => PackageDataSink::Encrypted(HashingWriter::new(ChunkedEncryptWriter::new(zip, c, path.clone())?)),
+        Some(c) => {
+            PackageDataSink::Encrypted(Box::new(HashingWriter::new(ChunkedEncryptWriter::new(zip, c, path.clone())?)))
+        }
         None => PackageDataSink::Plain(HashingWriter::new(zip)),
     };
     let mut zstd_encoder =
@@ -2125,7 +2127,7 @@ where
     };
     let zstd_decoder =
         zstd::stream::read::Decoder::new(reader).map_err(|e| format!("Failed to open zstd stream: {e}"))?;
-    let mut lines = BufReader::new(zstd_decoder).lines();
+    let lines = BufReader::new(zstd_decoder).lines();
 
     let mut table_rows_imported = 0u64;
     let mut copy_buf = Vec::with_capacity(64 * 1024);
@@ -2133,7 +2135,7 @@ where
     let mut insert_batch: Vec<Vec<Value>> = Vec::with_capacity(INSERT_BATCH_ROWS);
     let mut prefer_opengauss_duplicate_key = false;
 
-    while let Some(line_res) = lines.next() {
+    for line_res in lines {
         if is_import_cancelled(&request.import_id) {
             return Ok((table_rows_imported, true));
         }
@@ -2434,9 +2436,9 @@ mod tests {
             zip.start_file(&data_path, SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
                 .unwrap();
             let sink = match crypto.as_ref() {
-                Some(c) => PackageDataSink::Encrypted(HashingWriter::new(
+                Some(c) => PackageDataSink::Encrypted(Box::new(HashingWriter::new(
                     ChunkedEncryptWriter::new(&mut zip, c, data_path).unwrap(),
-                )),
+                ))),
                 None => PackageDataSink::Plain(HashingWriter::new(&mut zip)),
             };
             let mut encoder = zstd::stream::write::Encoder::new(sink, 3).unwrap();
