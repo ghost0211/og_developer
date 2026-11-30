@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
+import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useConnectionStore } from "@/stores/connectionStore";
 import { useToast } from "@/composables/useToast";
@@ -14,7 +15,7 @@ import { useSqlHighlighter } from "@/composables/useSqlHighlighter";
 import type { ConnectionConfig } from "@/types/database";
 import * as api from "@/lib/backend/api";
 import { executeWithProductionSqlGuard } from "@/lib/database/productionExecutionGuard";
-import { grantsFromQueryResult, resolveDatabaseUserAdminProviderForConnection, type DatabaseUserIdentity, type PrivilegeScope } from "@/lib/database/databaseUserAdmin";
+import { grantsFromQueryResult, postgresPrivilegeExecutionDatabase, resolveDatabaseUserAdminProviderForConnection, type DatabaseUserIdentity, type PrivilegeScope } from "@/lib/database/databaseUserAdmin";
 import {
   authorizationPlanSql,
   authorizationPlanStatus,
@@ -53,6 +54,7 @@ const createDialogOpen = ref(false);
 const passwordDialogOpen = ref(false);
 const sqlDialogOpen = ref(false);
 const pendingSql = ref("");
+const pendingDatabase = ref("");
 const pendingPlan = ref<AuthorizationPlan>();
 const pendingResults = ref<AuthorizationStepResult[]>([]);
 const pendingDanger = ref(false);
@@ -62,23 +64,41 @@ const createUser = ref("app_user");
 const createHost = ref("%");
 const createPassword = ref("");
 const newPassword = ref("");
-const privilegeDatabase = ref(props.connection.database || "*");
+const privilegeDatabase = ref(props.connection.database?.trim() || "postgres");
+const privilegeSchema = ref("public");
 const privilegeTable = ref("*");
 const privilegeScope = ref<PrivilegeScope>("database");
 const privilegeRole = ref("");
 const grantOption = ref(false);
 const selectedPrivileges = ref<string[]>(["SELECT"]);
+const availableDatabases = ref<string[]>([]);
+const availableSchemas = ref<string[]>([]);
+const availableTables = ref<string[]>([]);
+const loadingDatabases = ref(false);
+const loadingSchemas = ref(false);
+const loadingTables = ref(false);
 const createCanLogin = ref(true);
 const createAccountType = ref<AuthorizationAccountType>("standard");
 const createDatabases = ref<string[]>([]);
 const createDatabasesLoading = ref(false);
 const createDatabaseSearch = ref("");
 const createDatabaseAuthorizations = ref<DatabaseAuthorizationSelection[]>([]);
+const schemasCache = new Map<string, string[]>();
+const tablesCache = new Map<string, string[]>();
 let createPlanRequestId = 0;
+let databasesRequestId = 0;
+let schemasRequestId = 0;
+let tablesRequestId = 0;
+let grantsRequestId = 0;
+let loadedSchemasDatabase = "";
+let loadedSchemasInitialized = false;
+let loadedTablesKey = "";
+let inFlightTablesKey = "";
 
 const provider = computed(() => resolveDatabaseUserAdminProviderForConnection(props.connection));
 const supported = computed(() => provider.value !== null);
 const isPostgres = computed(() => provider.value?.dialect === "postgres");
+const defaultConnectionDatabase = computed(() => props.connection.database?.trim() || "");
 const canCreateUser = computed(() => !!provider.value?.createUserSql);
 const canAlterPassword = computed(() => !!provider.value?.alterPasswordSql);
 const canAlterLogin = computed(() => !!provider.value?.alterLoginSql);
@@ -95,9 +115,42 @@ const filteredUsers = computed(() => {
 const selectedPrivilegeSet = computed(() => new Set(selectedPrivileges.value));
 const availablePrivileges = computed(() => provider.value?.privilegesForScope?.(privilegeScope.value) ?? []);
 const hasPrivilegePicker = computed(() => privilegeScope.value !== "role");
+const privilegeDatabaseOptions = computed(() => (isPostgres.value ? availableDatabases.value : ["*", ...availableDatabases.value.filter((database) => database !== "*")]));
+const privilegeTableOptions = computed(() => ["*", ...availableTables.value.filter((table) => table !== "*")]);
+const availableMemberRoles = computed(() => {
+  const currentRole = selectedUser.value?.user;
+  return Array.from(new Set(users.value.map((user) => user.user).filter((role) => role && role !== currentRole)));
+});
+const roleDetailByName = computed(() => {
+  const details = new Map<string, string>();
+  for (const user of users.value) {
+    const detail = userDetail(user);
+    if (user.user && detail && !details.has(user.user)) details.set(user.user, detail);
+  }
+  return details;
+});
+const activeGrantsDatabase = computed(() => {
+  if (!isPostgres.value) return "";
+  if (privilegeScope.value === "schema" || privilegeScope.value === "table") {
+    const selected = privilegeDatabase.value.trim();
+    return selected && selected !== defaultConnectionDatabase.value ? selected : "";
+  }
+  return "";
+});
+const grantsDisplayDatabase = computed(() => activeGrantsDatabase.value || defaultConnectionDatabase.value);
+const canSubmitPrivilegeChange = computed(() => {
+  if (!selectedUser.value) return false;
+  if (privilegeScope.value === "role") return !!privilegeRole.value.trim();
+  if (isPostgres.value) {
+    if (privilegeScope.value === "database") return !!privilegeDatabase.value.trim();
+    if (privilegeScope.value === "schema") return !!privilegeDatabase.value.trim() && !!privilegeSchema.value.trim();
+    return !!privilegeDatabase.value.trim() && !!privilegeSchema.value.trim() && !!privilegeTable.value.trim();
+  }
+  return !!privilegeDatabase.value.trim() && !!privilegeTable.value.trim();
+});
 const loginDisableLabel = computed(() => (isPostgres.value ? t("userAdmin.disableLogin") : t("userAdmin.lock")));
 const loginEnableLabel = computed(() => (isPostgres.value ? t("userAdmin.enableLogin") : t("userAdmin.unlock")));
-const createNameLabel = computed(() => (isPostgres.value ? t("userAdmin.roleName") : t("userAdmin.username")));
+const createNameLabel = computed(() => (isPostgres.value && !createCanLogin.value ? t("userAdmin.roleName") : t("userAdmin.username")));
 const selectedDetail = computed(() => {
   const user = selectedUser.value;
   return user ? provider.value?.detail(user) || "" : "";
@@ -119,12 +172,29 @@ function syncPrivilegeSelectionFromGrants() {
   if (!grantsLoaded.value || !selectionFromGrants) return;
   const selection = selectionFromGrants({
     grants: grants.value,
-    database: privilegeDatabase.value,
+    database: isPostgres.value && privilegeScope.value !== "database" ? privilegeSchema.value : privilegeDatabase.value,
     table: privilegeTable.value,
     availablePrivileges: availablePrivileges.value,
   });
   selectedPrivileges.value = selection.privileges;
   grantOption.value = selection.grantOption;
+}
+
+function privilegeDatabaseDisplayName(option: string): string {
+  return option === "*" ? t("userAdmin.allDatabasesOption") : option;
+}
+
+function privilegeTableDisplayName(option: string): string {
+  return option === "*" ? t("userAdmin.allTablesOption") : option;
+}
+
+function defaultPrivilegeDatabase(): string {
+  return defaultConnectionDatabase.value || (isPostgres.value ? "postgres" : "*");
+}
+
+function executionDatabaseForPrivilegeScope(): string {
+  if (!isPostgres.value) return "";
+  return postgresPrivilegeExecutionDatabase(privilegeScope.value, privilegeDatabase.value);
 }
 
 function userKey(user: DatabaseUserIdentity): string {
@@ -175,29 +245,171 @@ async function loadUsers() {
 async function loadGrants() {
   const user = selectedUser.value;
   const userProvider = provider.value;
+  const requestId = ++grantsRequestId;
   if (!user || !userProvider) {
     grants.value = [];
     grantsLoaded.value = false;
+    loadingGrants.value = false;
     return;
   }
   loadingGrants.value = true;
   grantsLoaded.value = false;
   grantError.value = "";
   try {
-    const result = await api.executeQuery(props.connection.id, "", userProvider.showGrantsSql(user), undefined, undefined, {
+    const result = await api.executeQuery(props.connection.id, activeGrantsDatabase.value, userProvider.showGrantsSql(user), undefined, undefined, {
       maxRows: 1000,
     });
+    if (requestId !== grantsRequestId) return;
     grants.value = (userProvider.parseGrants ?? grantsFromQueryResult)(result);
     grantsLoaded.value = true;
     // Existing-user editing reflects the exact SHOW GRANTS scope; create-user defaults stay independent.
     syncPrivilegeSelectionFromGrants();
   } catch (error: any) {
+    if (requestId !== grantsRequestId) return;
     grantError.value = error?.message || String(error);
     grants.value = [];
     grantsLoaded.value = false;
   } finally {
-    loadingGrants.value = false;
+    if (requestId === grantsRequestId) loadingGrants.value = false;
   }
+}
+
+async function loadDatabases(options: { force?: boolean } = {}) {
+  if (!provider.value) return;
+  if (!options.force && loadingDatabases.value) return;
+  const requestId = ++databasesRequestId;
+  loadingDatabases.value = true;
+  try {
+    await ensureConnection();
+    const databases = Array.from(new Set((await api.listDatabases(props.connection.id)).map((database) => database.name.trim()).filter(Boolean)));
+    if (requestId !== databasesRequestId) return;
+    availableDatabases.value = databases;
+    if (databases.length > 0) {
+      const current = privilegeDatabase.value.trim();
+      const configuredDefault = defaultConnectionDatabase.value;
+      if (!current || (isPostgres.value && !configuredDefault && current === "postgres" && !databases.includes("postgres"))) {
+        privilegeDatabase.value = configuredDefault && databases.includes(configuredDefault) ? configuredDefault : databases.includes("postgres") ? "postgres" : databases[0];
+      }
+    }
+  } catch {
+    if (requestId !== databasesRequestId) return;
+    availableDatabases.value = [];
+  } finally {
+    if (requestId === databasesRequestId) loadingDatabases.value = false;
+  }
+}
+
+function reconcileSchemaAfterDatabaseLoad(schemas: string[], databaseChanged: boolean) {
+  const current = privilegeSchema.value.trim();
+  if (schemas.length > 0) {
+    if (!current || (databaseChanged && !schemas.includes(current)) || (!loadedSchemasInitialized && !schemas.includes(current))) {
+      privilegeSchema.value = schemas.includes("public") ? "public" : schemas[0];
+    }
+  } else if (databaseChanged) {
+    privilegeSchema.value = "";
+  }
+  loadedSchemasInitialized = true;
+}
+
+async function loadSchemasForDatabase(database: string, options: { databaseChanged?: boolean; force?: boolean } = {}) {
+  const targetDatabase = database.trim();
+  const requestId = ++schemasRequestId;
+  if (!isPostgres.value || !targetDatabase) {
+    availableSchemas.value = [];
+    loadedSchemasDatabase = "";
+    loadingSchemas.value = false;
+    return;
+  }
+  const cached = !options.force ? schemasCache.get(targetDatabase) : undefined;
+  if (cached) {
+    availableSchemas.value = cached;
+    loadedSchemasDatabase = targetDatabase;
+    loadingSchemas.value = false;
+    reconcileSchemaAfterDatabaseLoad(cached, !!options.databaseChanged);
+    if (privilegeScope.value === "table" && privilegeSchema.value.trim()) {
+      void loadTablesForSchema(targetDatabase, privilegeSchema.value, { force: options.force });
+    }
+    return;
+  }
+  loadingSchemas.value = true;
+  try {
+    await ensureConnection();
+    const schemas = Array.from(new Set((await api.listSchemas(props.connection.id, targetDatabase)).map((schema) => schema.trim()).filter(Boolean)));
+    if (requestId !== schemasRequestId) return;
+    schemasCache.set(targetDatabase, schemas);
+    availableSchemas.value = schemas;
+    loadedSchemasDatabase = targetDatabase;
+    reconcileSchemaAfterDatabaseLoad(schemas, !!options.databaseChanged);
+    if (privilegeScope.value === "table" && privilegeSchema.value.trim()) {
+      void loadTablesForSchema(targetDatabase, privilegeSchema.value, { force: options.force });
+    }
+  } catch {
+    if (requestId !== schemasRequestId) return;
+    availableSchemas.value = [];
+    loadedSchemasDatabase = targetDatabase;
+    if (options.databaseChanged) privilegeSchema.value = "";
+  } finally {
+    if (requestId === schemasRequestId) loadingSchemas.value = false;
+  }
+}
+
+async function loadTablesForSchema(database: string, schema: string, options: { force?: boolean } = {}) {
+  const targetDatabase = database.trim();
+  const targetSchema = schema.trim();
+  if (!targetDatabase || (isPostgres.value && !targetSchema) || (!isPostgres.value && targetDatabase === "*")) {
+    tablesRequestId += 1;
+    availableTables.value = [];
+    loadedTablesKey = "";
+    inFlightTablesKey = "";
+    loadingTables.value = false;
+    return;
+  }
+  const key = `${targetDatabase}\u0000${targetSchema}`;
+  if (!options.force && (loadedTablesKey === key || inFlightTablesKey === key)) return;
+  const requestId = ++tablesRequestId;
+  const cached = !options.force ? tablesCache.get(key) : undefined;
+  if (cached) {
+    availableTables.value = cached;
+    loadedTablesKey = key;
+    inFlightTablesKey = "";
+    loadingTables.value = false;
+    return;
+  }
+  inFlightTablesKey = key;
+  loadingTables.value = true;
+  try {
+    await ensureConnection();
+    const tables = Array.from(new Set((await api.listTables(props.connection.id, targetDatabase, targetSchema, undefined, 5000)).map((table) => table.name.trim()).filter(Boolean)));
+    if (requestId !== tablesRequestId) return;
+    tablesCache.set(key, tables);
+    availableTables.value = tables;
+    loadedTablesKey = key;
+  } catch {
+    if (requestId !== tablesRequestId) return;
+    availableTables.value = [];
+    loadedTablesKey = key;
+  } finally {
+    if (requestId === tablesRequestId) {
+      inFlightTablesKey = "";
+      loadingTables.value = false;
+    }
+  }
+}
+
+async function refreshAll() {
+  schemasCache.clear();
+  tablesCache.clear();
+  loadedSchemasDatabase = "";
+  loadedTablesKey = "";
+  inFlightTablesKey = "";
+  const tasks: Promise<unknown>[] = [loadUsers(), loadDatabases({ force: true })];
+  if (selectedUser.value) tasks.push(loadGrants());
+  if (isPostgres.value && (privilegeScope.value === "schema" || privilegeScope.value === "table") && privilegeDatabase.value.trim()) {
+    tasks.push(loadSchemasForDatabase(privilegeDatabase.value, { force: true }));
+  } else if (!isPostgres.value && privilegeDatabase.value.trim() && privilegeDatabase.value.trim() !== "*") {
+    tasks.push(loadTablesForSchema(privilegeDatabase.value, "", { force: true }));
+  }
+  await Promise.allSettled(tasks);
 }
 
 function selectUser(user: DatabaseUserIdentity) {
@@ -223,7 +435,9 @@ async function openCreateUserDialog() {
   createDatabasesLoading.value = true;
   try {
     await ensureConnection();
-    createDatabases.value = (await api.listDatabases(props.connection.id)).map((database) => database.name);
+    const databases = Array.from(new Set((await api.listDatabases(props.connection.id)).map((database) => database.name.trim()).filter(Boolean)));
+    createDatabases.value = databases;
+    availableDatabases.value = databases;
   } catch (error: any) {
     toast(t("userAdmin.loadDatabasesFailed", { message: error?.message || String(error) }), 5000);
   } finally {
@@ -259,8 +473,9 @@ function toggleCreateDatabasePrivilege(database: string, privilege: string) {
   selection.privileges = Array.from(privileges);
 }
 
-function previewSql(sql: string, options: { danger?: boolean; afterApply?: () => Promise<void> } = {}) {
+function previewSql(sql: string, options: { danger?: boolean; database?: string; afterApply?: () => Promise<void> } = {}) {
   pendingSql.value = sql;
+  pendingDatabase.value = options.database?.trim() || "";
   pendingPlan.value = undefined;
   pendingResults.value = [];
   pendingDanger.value = !!options.danger;
@@ -272,16 +487,17 @@ async function applyPendingSql() {
   if (!pendingSql.value.trim()) return;
   applying.value = true;
   try {
+    const targetDatabase = pendingPlan.value ? "" : pendingDatabase.value;
     const result = await executeWithProductionSqlGuard({
       connection: props.connection,
-      database: "",
+      database: targetDatabase,
       sql: pendingSql.value,
       source: t("production.sourceAdmin"),
       execute: async () => {
         if (pendingPlan.value) {
           return executeAuthorizationPlan(pendingPlan.value, (step) => api.executeMulti(props.connection.id, step.database, step.sql, undefined, undefined, { maxRows: 1000, continueOnError: true }));
         }
-        const queryResults = await api.executeMulti(props.connection.id, "", pendingSql.value, undefined, undefined, { maxRows: 1000, continueOnError: true });
+        const queryResults = await api.executeMulti(props.connection.id, targetDatabase, pendingSql.value, undefined, undefined, { maxRows: 1000, continueOnError: true });
         const failed = queryResults.find((item) => item.execution_error === true);
         if (failed) throw new Error(String(failed.rows[0]?.[0] ?? t("userAdmin.applyFailedUnknown")));
         return [] as AuthorizationStepResult[];
@@ -335,6 +551,7 @@ async function previewCreateUser() {
       databases,
     });
     pendingPlan.value = plan;
+    pendingDatabase.value = "";
     pendingSql.value = authorizationPlanSql(plan);
     pendingResults.value = [];
     pendingDanger.value = createAccountType.value === "admin";
@@ -414,17 +631,19 @@ function previewGrant() {
   const user = selectedUser.value;
   const userProvider = provider.value;
   const grantPrivilegesSql = userProvider?.grantPrivilegesSql;
-  if (!user || !grantPrivilegesSql || (privilegeScope.value === "role" && !privilegeRole.value.trim())) return;
+  if (!user || !grantPrivilegesSql || !canSubmitPrivilegeChange.value) return;
   previewSql(
     grantPrivilegesSql({
       user,
       privileges: selectedPrivileges.value,
       database: privilegeDatabase.value,
+      schema: isPostgres.value ? privilegeSchema.value : undefined,
       table: privilegeTable.value,
       grantOption: grantOption.value,
       scope: privilegeScope.value,
       role: privilegeRole.value,
     }),
+    { database: executionDatabaseForPrivilegeScope() },
   );
 }
 
@@ -432,28 +651,40 @@ function previewRevoke() {
   const user = selectedUser.value;
   const userProvider = provider.value;
   const revokePrivilegesSql = userProvider?.revokePrivilegesSql;
-  if (!user || !revokePrivilegesSql || (privilegeScope.value === "role" && !privilegeRole.value.trim())) return;
+  if (!user || !revokePrivilegesSql || !canSubmitPrivilegeChange.value) return;
   previewSql(
     revokePrivilegesSql({
       user,
       privileges: selectedPrivileges.value,
       database: privilegeDatabase.value,
+      schema: isPostgres.value ? privilegeSchema.value : undefined,
       table: privilegeTable.value,
       scope: privilegeScope.value,
       role: privilegeRole.value,
     }),
-    { danger: true },
+    { danger: true, database: executionDatabaseForPrivilegeScope() },
   );
 }
 
-function resetPrivilegeDefaults(scope: PrivilegeScope) {
+function resetPrivilegeDefaults(scope: PrivilegeScope, options: { resetTargets?: boolean } = {}) {
   const userProvider = provider.value;
   if (!userProvider) return;
   selectedPrivileges.value = userProvider.defaultPrivilegesForScope?.(scope) ?? [];
-  if (userProvider.dialect === "postgres") {
-    if (scope === "database") privilegeDatabase.value = props.connection.database || "postgres";
-    if (scope === "schema" || scope === "table") privilegeDatabase.value = "public";
-    if (scope === "table") privilegeTable.value = "*";
+  if (options.resetTargets || !privilegeDatabase.value.trim()) {
+    privilegeDatabase.value = defaultPrivilegeDatabase();
+  }
+  if (options.resetTargets) {
+    privilegeSchema.value = "public";
+    privilegeTable.value = "*";
+    privilegeRole.value = "";
+    grantOption.value = false;
+  } else {
+    if ((scope === "schema" || scope === "table") && !privilegeSchema.value.trim()) {
+      privilegeSchema.value = availableSchemas.value.includes("public") ? "public" : availableSchemas.value[0] || "public";
+    }
+    if (scope === "table" && !privilegeTable.value.trim()) {
+      privilegeTable.value = "*";
+    }
   }
 }
 
@@ -466,26 +697,43 @@ watch(
   },
 );
 
-watch(
-  () => selectedUserKey.value,
-  () => {
-    grantsLoaded.value = false;
-    void loadGrants();
-  },
-);
+watch([selectedUserKey, activeGrantsDatabase], () => {
+  grantsLoaded.value = false;
+  void loadGrants();
+});
+
+watch(selectedUser, (user) => {
+  if (user && privilegeRole.value === user.user) privilegeRole.value = "";
+});
 
 watch(
   () => props.connection.id,
   () => {
+    databasesRequestId += 1;
+    schemasRequestId += 1;
+    tablesRequestId += 1;
+    grantsRequestId += 1;
     users.value = [];
+    availableDatabases.value = [];
+    availableSchemas.value = [];
+    availableTables.value = [];
+    loadingDatabases.value = false;
+    loadingSchemas.value = false;
+    loadingTables.value = false;
+    schemasCache.clear();
+    tablesCache.clear();
+    loadedSchemasDatabase = "";
+    loadedSchemasInitialized = false;
+    loadedTablesKey = "";
+    inFlightTablesKey = "";
     createDatabases.value = [];
     createDatabaseAuthorizations.value = [];
     selectedUserKey.value = "";
     grants.value = [];
     grantsLoaded.value = false;
     privilegeScope.value = provider.value?.defaultScope ?? "database";
-    resetPrivilegeDefaults(privilegeScope.value);
-    void loadUsers();
+    resetPrivilegeDefaults(privilegeScope.value, { resetTargets: true });
+    void Promise.allSettled([loadUsers(), loadDatabases({ force: true })]);
   },
 );
 
@@ -493,7 +741,7 @@ watch(
   () => provider.value,
   () => {
     privilegeScope.value = provider.value?.defaultScope ?? "database";
-    resetPrivilegeDefaults(privilegeScope.value);
+    resetPrivilegeDefaults(privilegeScope.value, { resetTargets: true });
   },
   { immediate: true },
 );
@@ -506,9 +754,74 @@ watch(
   },
 );
 
-watch([privilegeDatabase, privilegeTable], syncPrivilegeSelectionFromGrants);
+watch([privilegeScope, privilegeDatabase], () => {
+  if (!isPostgres.value) {
+    const db = privilegeDatabase.value.trim();
+    if (!db || db === "*") {
+      tablesRequestId += 1;
+      availableTables.value = [];
+      loadedTablesKey = "";
+      inFlightTablesKey = "";
+      loadingTables.value = false;
+      return;
+    }
+    const nextKey = `${db}\u0000`;
+    if (loadedTablesKey !== "" && loadedTablesKey !== nextKey) privilegeTable.value = "*";
+    void loadTablesForSchema(db, "");
+    return;
+  }
+  if (privilegeScope.value !== "schema" && privilegeScope.value !== "table") return;
+  const db = privilegeDatabase.value.trim();
+  if (!db) {
+    schemasRequestId += 1;
+    tablesRequestId += 1;
+    availableSchemas.value = [];
+    availableTables.value = [];
+    loadedSchemasDatabase = "";
+    loadedTablesKey = "";
+    inFlightTablesKey = "";
+    loadingSchemas.value = false;
+    loadingTables.value = false;
+    return;
+  }
+  const databaseChanged = loadedSchemasDatabase !== "" && loadedSchemasDatabase !== db;
+  if (databaseChanged) {
+    tablesRequestId += 1;
+    privilegeTable.value = "*";
+    availableTables.value = [];
+    loadedTablesKey = "";
+    inFlightTablesKey = "";
+    loadingTables.value = false;
+  }
+  void loadSchemasForDatabase(db, { databaseChanged });
+});
 
-onMounted(loadUsers);
+watch([privilegeScope, privilegeSchema], () => {
+  if (!isPostgres.value || privilegeScope.value !== "table") return;
+  const db = privilegeDatabase.value.trim();
+  const schema = privilegeSchema.value.trim();
+  if (!db || !schema) {
+    tablesRequestId += 1;
+    availableTables.value = [];
+    loadedTablesKey = "";
+    inFlightTablesKey = "";
+    loadingTables.value = false;
+    return;
+  }
+  const nextKey = `${db}\u0000${schema}`;
+  if (loadedTablesKey !== "" && loadedTablesKey !== nextKey) {
+    privilegeTable.value = "*";
+  }
+  if (loadedSchemasDatabase === db) {
+    void loadTablesForSchema(db, schema);
+  }
+});
+
+watch([privilegeDatabase, privilegeSchema, privilegeTable], syncPrivilegeSelectionFromGrants);
+
+onMounted(() => {
+  void Promise.allSettled([loadUsers(), loadDatabases()]);
+});
 </script>
 
 <template>
@@ -520,8 +833,8 @@ onMounted(loadUsers);
         <Badge variant="outline" class="h-5 rounded-md px-1.5 text-[11px]">{{ connection.name }}</Badge>
       </div>
       <div class="ml-auto flex items-center gap-1.5">
-        <Button variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" @click="loadUsers">
-          <Loader2 v-if="loadingUsers" class="h-3.5 w-3.5 animate-spin" />
+        <Button variant="outline" size="sm" class="h-7 gap-1.5 px-2 text-xs" @click="refreshAll">
+          <Loader2 v-if="loadingUsers || loadingDatabases" class="h-3.5 w-3.5 animate-spin" />
           <RefreshCcw v-else class="h-3.5 w-3.5" />
           {{ t("grid.refresh") }}
         </Button>
@@ -607,7 +920,10 @@ onMounted(loadUsers);
           <section class="flex min-h-0 flex-col" :class="{ 'border-r': canEditPrivileges }">
             <div class="flex h-9 shrink-0 items-center gap-2 border-b bg-muted/20 px-3 text-xs font-medium">
               <ShieldCheck class="h-3.5 w-3.5" />
-              {{ t("userAdmin.grants") }}
+              <span>{{ t("userAdmin.grants") }}</span>
+              <Badge v-if="isPostgres && grantsDisplayDatabase" variant="outline" class="ml-auto h-5 max-w-[180px] rounded-md px-1.5 font-normal text-[11px]" :title="t('userAdmin.grantsDatabaseTitle', { database: grantsDisplayDatabase })">
+                <span class="truncate">{{ grantsDisplayDatabase }}</span>
+              </Badge>
             </div>
             <div class="min-h-0 flex-1 overflow-auto p-3">
               <div v-if="loadingGrants" class="flex items-center gap-2 text-xs text-muted-foreground">
@@ -642,16 +958,102 @@ onMounted(loadUsers);
 
               <template v-if="privilegeScope === 'role'">
                 <label class="mb-2 block text-xs font-medium">{{ t("userAdmin.memberRole") }}</label>
-                <Input v-model="privilegeRole" class="mb-3 h-8 text-xs" :placeholder="t('userAdmin.memberRole')" />
+                <SearchableSelect
+                  v-model="privilegeRole"
+                  :options="availableMemberRoles"
+                  :placeholder="t('userAdmin.selectMemberRole')"
+                  :search-placeholder="t('userAdmin.searchMemberRole')"
+                  :empty-text="t('userAdmin.emptyMemberRoles')"
+                  :loading-text="t('userAdmin.loadingUsers')"
+                  :loading="loadingUsers"
+                  allow-custom
+                  trigger-variant="outline"
+                  trigger-class="mb-3 h-8 w-full justify-between px-2.5 text-xs"
+                  content-class="w-[var(--reka-popover-trigger-width)]"
+                  list-class="w-full"
+                  item-class="h-7 text-xs"
+                >
+                  <template #option-label="{ option, label }">
+                    <div class="flex min-w-0 items-center justify-between gap-2">
+                      <span class="min-w-0 flex-1 truncate">{{ label }}</span>
+                      <span v-if="roleDetailByName.get(option)" class="shrink-0 text-[10px] text-muted-foreground">{{ roleDetailByName.get(option) }}</span>
+                    </div>
+                  </template>
+                  <template #custom-option-label="{ value }">
+                    <span class="block truncate">{{ t("userAdmin.useCustomTarget", { value }) }}</span>
+                  </template>
+                </SearchableSelect>
               </template>
               <template v-else>
-                <label class="mb-2 block text-xs font-medium">
-                  {{ isPostgres && privilegeScope !== "database" ? t("userAdmin.schema") : t("userAdmin.database") }}
-                </label>
-                <Input v-model="privilegeDatabase" class="mb-3 h-8 text-xs" :placeholder="isPostgres ? 'public' : '*'" />
+                <label class="mb-2 block text-xs font-medium">{{ t("userAdmin.database") }}</label>
+                <SearchableSelect
+                  v-model="privilegeDatabase"
+                  :options="privilegeDatabaseOptions"
+                  :placeholder="t('userAdmin.selectDatabase')"
+                  :search-placeholder="t('userAdmin.searchDatabase')"
+                  :empty-text="t('userAdmin.emptyDatabases')"
+                  :loading-text="t('userAdmin.loadingDatabases')"
+                  :loading="loadingDatabases"
+                  :display-name="privilegeDatabaseDisplayName"
+                  allow-custom
+                  trigger-variant="outline"
+                  trigger-class="mb-3 h-8 w-full justify-between px-2.5 text-xs"
+                  content-class="w-[var(--reka-popover-trigger-width)]"
+                  list-class="w-full"
+                  item-class="h-7 text-xs"
+                >
+                  <template #custom-option-label="{ value }">
+                    <span class="block truncate">{{ t("userAdmin.useCustomTarget", { value }) }}</span>
+                  </template>
+                </SearchableSelect>
+
+                <template v-if="isPostgres && (privilegeScope === 'schema' || privilegeScope === 'table')">
+                  <label class="mb-2 block text-xs font-medium">{{ t("userAdmin.schema") }}</label>
+                  <SearchableSelect
+                    v-model="privilegeSchema"
+                    :options="availableSchemas"
+                    :placeholder="t('userAdmin.selectSchema')"
+                    :search-placeholder="t('userAdmin.searchSchema')"
+                    :empty-text="t('userAdmin.emptySchemas')"
+                    :loading-text="t('userAdmin.loadingSchemas')"
+                    :loading="loadingSchemas"
+                    :disabled="!privilegeDatabase.trim()"
+                    allow-custom
+                    trigger-variant="outline"
+                    trigger-class="mb-3 h-8 w-full justify-between px-2.5 text-xs"
+                    content-class="w-[var(--reka-popover-trigger-width)]"
+                    list-class="w-full"
+                    item-class="h-7 text-xs"
+                  >
+                    <template #custom-option-label="{ value }">
+                      <span class="block truncate">{{ t("userAdmin.useCustomTarget", { value }) }}</span>
+                    </template>
+                  </SearchableSelect>
+                </template>
+
                 <template v-if="!isPostgres || privilegeScope === 'table'">
                   <label class="mb-2 block text-xs font-medium">{{ t("userAdmin.table") }}</label>
-                  <Input v-model="privilegeTable" class="mb-3 h-8 text-xs" placeholder="*" />
+                  <SearchableSelect
+                    v-model="privilegeTable"
+                    :options="privilegeTableOptions"
+                    :placeholder="t('userAdmin.selectTable')"
+                    :search-placeholder="t('userAdmin.searchTable')"
+                    :empty-text="t('userAdmin.emptyTables')"
+                    :loading-text="t('userAdmin.loadingTables')"
+                    :loading="loadingTables"
+                    :disabled="!privilegeDatabase.trim() || (isPostgres && !privilegeSchema.trim())"
+                    :display-name="privilegeTableDisplayName"
+                    allow-custom
+                    trigger-variant="outline"
+                    trigger-class="mb-3 h-8 w-full justify-between px-2.5 text-xs"
+                    content-class="w-[var(--reka-popover-trigger-width)]"
+                    list-class="w-full"
+                    item-class="h-7 text-xs"
+                  >
+                    <template #custom-option-label="{ value }">
+                      <span class="block truncate">{{ t("userAdmin.useCustomTarget", { value }) }}</span>
+                    </template>
+                  </SearchableSelect>
                 </template>
               </template>
 
@@ -677,10 +1079,10 @@ onMounted(loadUsers);
               </label>
             </div>
             <div class="flex shrink-0 items-center justify-end gap-2 border-t p-3">
-              <Button v-if="canRevokePrivileges" variant="outline" size="sm" class="h-7 px-2 text-xs" @click="previewRevoke">
+              <Button v-if="canRevokePrivileges" variant="outline" size="sm" class="h-7 px-2 text-xs" :disabled="!canSubmitPrivilegeChange" @click="previewRevoke">
                 {{ t("userAdmin.revoke") }}
               </Button>
-              <Button v-if="canGrantPrivileges" size="sm" class="h-7 px-2 text-xs" @click="previewGrant">
+              <Button v-if="canGrantPrivileges" size="sm" class="h-7 px-2 text-xs" :disabled="!canSubmitPrivilegeChange" @click="previewGrant">
                 {{ t("userAdmin.grant") }}
               </Button>
             </div>
@@ -715,9 +1117,10 @@ onMounted(loadUsers);
             <label class="block text-xs font-medium">{{ t("userAdmin.host") }}</label>
             <Input v-model="createHost" />
           </template>
-          <label v-else class="flex items-center gap-2 text-xs">
+          <label v-else class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
             <input v-model="createCanLogin" type="checkbox" class="h-3.5 w-3.5 accent-primary" />
-            {{ t("userAdmin.allowLogin") }}
+            <span>{{ t("userAdmin.allowLogin") }}</span>
+            <span class="text-[11px] text-muted-foreground">{{ t("userAdmin.allowLoginHint") }}</span>
           </label>
           <label class="block text-xs font-medium">{{ t("connection.password") }}</label>
           <PasswordInput v-model="createPassword" />
@@ -812,6 +1215,9 @@ onMounted(loadUsers);
             <AlertTriangle v-if="pendingDanger" class="h-4 w-4 text-destructive" />
             {{ t("userAdmin.sqlPreview") }}
           </DialogTitle>
+          <div v-if="!pendingPlan && pendingDatabase" class="text-xs text-muted-foreground">
+            {{ t("userAdmin.targetDatabaseHint", { database: pendingDatabase }) }}
+          </div>
         </DialogHeader>
         <pre class="max-h-[50vh] min-h-44 overflow-auto whitespace-pre-wrap rounded-md border bg-muted/30 p-3 font-mono text-xs leading-5" v-html="highlightedPendingSql" />
         <div v-if="pendingResults.length > 0" class="grid gap-2 rounded-md border p-3">

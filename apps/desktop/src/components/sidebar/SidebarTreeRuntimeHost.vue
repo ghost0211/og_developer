@@ -99,6 +99,21 @@ import { handleSidebarTreeDeleteShortcut } from "@/lib/sidebar/sidebarTreeDelete
 import { dataTableDoubleClickAction } from "@/lib/tabs/dataTabActivation";
 import { buildCreateDatabaseSql } from "@/lib/database/createDatabaseSql";
 import {
+  POSTGRES_COMMON_LOCALE_OPTIONS,
+  POSTGRES_FALLBACK_TABLESPACE_OPTIONS,
+  POSTGRES_FALLBACK_TEMPLATE_OPTIONS,
+  POSTGRES_LIST_LOCALES_SQL,
+  POSTGRES_LIST_TABLESPACES_SQL,
+  POSTGRES_LIST_TEMPLATES_SQL,
+  isOpenGaussTimezoneSupported,
+  mergeLocaleOptions,
+  needsTemplate0ForDatabaseOptions,
+  normalizeOpenGaussCompatibility,
+  parseCreateDatabaseConnectionLimit,
+  parseFirstStringColumn,
+  sortCreateDatabaseUsers,
+} from "@/lib/database/createDatabaseOptions";
+import {
   buildCreateSchemaSql,
   buildDropDatabaseSql,
   buildDropObjectSql,
@@ -206,6 +221,23 @@ import {
   createDatabaseName,
   createDatabaseCharset,
   createDatabaseCollation,
+  createDatabaseOwner,
+  createDatabaseTemplate,
+  createDatabaseTemplateTouched,
+  createDatabaseEncoding,
+  createDatabaseLcCollate,
+  createDatabaseLcCtype,
+  createDatabaseCompatibility,
+  createDatabaseTablespace,
+  createDatabaseConnectionLimit,
+  createDatabaseTimezone,
+  createDatabaseComment,
+  createDatabaseShowAdvanced,
+  createDatabaseUserSearch,
+  createDatabaseTemplateOptions,
+  createDatabaseTablespaceOptions,
+  createDatabaseLocaleOptions,
+  createDatabaseMetadataLoading,
   createDatabaseUsers,
   createDatabaseSelectedUsers,
   createDatabaseUsersLoading,
@@ -396,6 +428,8 @@ function routeTreeItemDialogController() {
   });
   routedController.pasteTableDataCopySupported = pasteTableDataCopySupported.value;
   routedController.canSetCreateDatabaseCharset = canSetCreateDatabaseCharset.value;
+  routedController.canSetCreateDatabasePostgresOptions = canSetCreateDatabasePostgresOptions.value;
+  routedController.canSetCreateDatabaseCompatibility = canSetCreateDatabaseCompatibility.value;
   routedController.canEditDatabaseCharsetCollation = canEditDatabaseCharsetCollation.value;
   routedController.canEditDatabaseComment = canEditDatabaseComment.value;
   emit("open-dialog-controller", routedController);
@@ -2220,6 +2254,15 @@ const isConnectionSchemaCreation = computed(() => {
 
 const canSetCreateDatabaseCharset = computed(() => false);
 
+const createDatabaseTargetType = computed(() => {
+  const target = sidebarFormTarget.value ?? activeNode.value;
+  return databaseTypeForNode(target);
+});
+
+const canSetCreateDatabasePostgresOptions = computed(() => createDatabaseTargetType.value === "postgres" || createDatabaseTargetType.value === "opengauss");
+
+const canSetCreateDatabaseCompatibility = computed(() => createDatabaseTargetType.value === "opengauss");
+
 const canDropDatabase = computed(() => {
   const config = activeNode.value.connectionId ? connectionStore.getConfig(activeNode.value.connectionId) : undefined;
   return activeNode.value.type === "database" && supportsDatabaseCreation(config?.db_type);
@@ -2489,6 +2532,23 @@ function openCreateDatabaseDialog() {
   createDatabaseName.value = "";
   createDatabaseCharset.value = "utf8mb4";
   createDatabaseCollation.value = "utf8mb4_unicode_ci";
+  createDatabaseOwner.value = "";
+  createDatabaseTemplate.value = "";
+  createDatabaseTemplateTouched.value = false;
+  createDatabaseEncoding.value = "";
+  createDatabaseLcCollate.value = "";
+  createDatabaseLcCtype.value = "";
+  createDatabaseCompatibility.value = "";
+  createDatabaseTablespace.value = "";
+  createDatabaseConnectionLimit.value = "";
+  createDatabaseTimezone.value = "";
+  createDatabaseComment.value = "";
+  createDatabaseShowAdvanced.value = false;
+  createDatabaseUserSearch.value = "";
+  createDatabaseTemplateOptions.value = [...POSTGRES_FALLBACK_TEMPLATE_OPTIONS];
+  createDatabaseTablespaceOptions.value = [...POSTGRES_FALLBACK_TABLESPACE_OPTIONS];
+  createDatabaseLocaleOptions.value = [...POSTGRES_COMMON_LOCALE_OPTIONS];
+  createDatabaseMetadataLoading.value = false;
   createDatabaseUsers.value = [];
   createDatabaseSelectedUsers.value = [];
   createDatabaseUsersLoading.value = false;
@@ -2501,10 +2561,84 @@ function openCreateDatabaseDialog() {
   if (canSetCreateDatabaseCharset.value) {
     void loadCreateDatabaseCharsetMetadata();
   }
+  if (canSetCreateDatabasePostgresOptions.value) {
+    void loadCreateDatabasePostgresMetadata();
+  }
   void loadCreateDatabaseUsers();
 }
 
 let createDatabaseUsersRequestId = 0;
+let createDatabaseMetadataRequestId = 0;
+
+function syncCreateDatabaseTemplateForOptions() {
+  if (needsTemplate0ForDatabaseOptions({ encoding: createDatabaseEncoding.value, lcCollate: createDatabaseLcCollate.value, lcCtype: createDatabaseLcCtype.value })) {
+    if (!createDatabaseTemplate.value.trim() && !createDatabaseTemplateTouched.value) {
+      createDatabaseTemplate.value = "template0";
+    }
+    return;
+  }
+  if (!createDatabaseTemplateTouched.value && createDatabaseTemplate.value === "template0") {
+    createDatabaseTemplate.value = "";
+  }
+}
+
+function updateCreateDatabaseTemplate(value: string) {
+  createDatabaseTemplate.value = value;
+  createDatabaseTemplateTouched.value = true;
+}
+
+function updateCreateDatabaseEncoding(value: string) {
+  createDatabaseEncoding.value = value;
+  syncCreateDatabaseTemplateForOptions();
+}
+
+function updateCreateDatabaseLcCollate(value: string) {
+  createDatabaseLcCollate.value = value;
+  syncCreateDatabaseTemplateForOptions();
+}
+
+function updateCreateDatabaseLcCtype(value: string) {
+  createDatabaseLcCtype.value = value;
+  syncCreateDatabaseTemplateForOptions();
+}
+
+function updateCreateDatabaseCompatibility(value: string) {
+  const normalized = normalizeOpenGaussCompatibility(value);
+  createDatabaseCompatibility.value = normalized;
+  if (!isOpenGaussTimezoneSupported(normalized)) {
+    createDatabaseTimezone.value = "";
+  }
+}
+
+async function loadCreateDatabasePostgresMetadata() {
+  const node = sidebarFormTarget.value ?? activeNode.value;
+  if (!node.connectionId) return;
+  const connectionId = node.connectionId;
+  const requestId = ++createDatabaseMetadataRequestId;
+  const requestOwner = sidebarTreeDialogOwner.value;
+  const requestIsActive = () => requestId === createDatabaseMetadataRequestId && sidebarTreeDialogOwner.value === requestOwner && sidebarFormTarget.value?.connectionId === connectionId && showCreateDatabaseDialog.value;
+  createDatabaseMetadataLoading.value = true;
+  try {
+    await connectionStore.ensureConnected(connectionId);
+    const [templatesResult, tablespacesResult, localesResult] = await Promise.allSettled([
+      api.executeQuery(connectionId, "", POSTGRES_LIST_TEMPLATES_SQL, undefined, undefined, { maxRows: 500 }),
+      api.executeQuery(connectionId, "", POSTGRES_LIST_TABLESPACES_SQL, undefined, undefined, { maxRows: 500 }),
+      api.executeQuery(connectionId, "", POSTGRES_LIST_LOCALES_SQL, undefined, undefined, { maxRows: 500 }),
+    ]);
+    if (!requestIsActive()) return;
+    createDatabaseTemplateOptions.value = parseFirstStringColumn(templatesResult.status === "fulfilled" ? templatesResult.value : undefined, POSTGRES_FALLBACK_TEMPLATE_OPTIONS);
+    createDatabaseTablespaceOptions.value = parseFirstStringColumn(tablespacesResult.status === "fulfilled" ? tablespacesResult.value : undefined, POSTGRES_FALLBACK_TABLESPACE_OPTIONS);
+    const serverLocales = parseFirstStringColumn(localesResult.status === "fulfilled" ? localesResult.value : undefined, []);
+    createDatabaseLocaleOptions.value = mergeLocaleOptions(serverLocales);
+  } catch {
+    if (!requestIsActive()) return;
+    createDatabaseTemplateOptions.value = [...POSTGRES_FALLBACK_TEMPLATE_OPTIONS];
+    createDatabaseTablespaceOptions.value = [...POSTGRES_FALLBACK_TABLESPACE_OPTIONS];
+    createDatabaseLocaleOptions.value = [...POSTGRES_COMMON_LOCALE_OPTIONS];
+  } finally {
+    if (requestIsActive()) createDatabaseMetadataLoading.value = false;
+  }
+}
 
 async function loadCreateDatabaseUsers() {
   const node = sidebarFormTarget.value ?? activeNode.value;
@@ -2521,11 +2655,11 @@ async function loadCreateDatabaseUsers() {
     await connectionStore.ensureConnected(connectionId);
     try {
       const result = await api.executeQuery(connectionId, "", userProvider.listUsersSql(), undefined, undefined, { maxRows: 5000 });
-      if (requestIsActive()) createDatabaseUsers.value = userProvider.parseUsers(result);
+      if (requestIsActive()) createDatabaseUsers.value = sortCreateDatabaseUsers(userProvider.parseUsers(result));
     } catch (error) {
       if (!userProvider.fallbackListUsersSql || !userProvider.parseFallbackUsers) throw error;
       const result = await api.executeQuery(connectionId, "", userProvider.fallbackListUsersSql(), undefined, undefined, { maxRows: 5000 });
-      if (requestIsActive()) createDatabaseUsers.value = userProvider.parseFallbackUsers(result);
+      if (requestIsActive()) createDatabaseUsers.value = sortCreateDatabaseUsers(userProvider.parseFallbackUsers(result));
     }
   } catch (error: any) {
     if (requestIsActive()) {
@@ -2624,9 +2758,16 @@ async function confirmCreateDatabase() {
   const node = sidebarFormTarget.value ?? activeNode.value;
   const name = createDatabaseName.value.trim();
   if (!name || !node.connectionId) return;
+  const parsedConnectionLimit = parseCreateDatabaseConnectionLimit(createDatabaseConnectionLimit.value);
+  if (!parsedConnectionLimit.valid) return;
   try {
     await connectionStore.ensureConnected(node.connectionId);
     const config = connectionStore.getConfig(node.connectionId);
+    const effectiveType = databaseTypeForNode(node);
+    const isPostgresFamily = effectiveType === "postgres" || effectiveType === "opengauss";
+    const isOpenGauss = effectiveType === "opengauss";
+    const compatibility = isOpenGauss ? normalizeOpenGaussCompatibility(createDatabaseCompatibility.value) : "";
+    const timezone = isOpenGauss && isOpenGaussTimezoneSupported(compatibility) ? createDatabaseTimezone.value.trim() : "";
     const sql = await buildCreateDatabaseSql({
       databaseType: config?.db_type,
       driverProfile: config?.driver_profile,
@@ -2634,11 +2775,35 @@ async function confirmCreateDatabase() {
       name,
       charset: createDatabaseCharset.value,
       collation: createDatabaseCollation.value,
+      owner: isPostgresFamily ? createDatabaseOwner.value.trim() || undefined : undefined,
+      template: isPostgresFamily ? createDatabaseTemplate.value.trim() || undefined : undefined,
+      encoding: isPostgresFamily ? createDatabaseEncoding.value.trim() || undefined : undefined,
+      lcCollate: isPostgresFamily ? createDatabaseLcCollate.value.trim() || undefined : undefined,
+      lcCtype: isPostgresFamily ? createDatabaseLcCtype.value.trim() || undefined : undefined,
+      dbCompatibility: compatibility || undefined,
+      tablespace: isPostgresFamily ? createDatabaseTablespace.value.trim() || undefined : undefined,
+      connectionLimit: isPostgresFamily ? parsedConnectionLimit.value : undefined,
+      dbTimezone: timezone || undefined,
     });
+    const comment = isPostgresFamily ? createDatabaseComment.value.trim() : "";
+    const commentSql = comment
+      ? await buildUpdateDatabasePropertiesSql({
+          databaseType: config?.db_type,
+          driverProfile: config?.driver_profile,
+          target: "database",
+          name,
+          comment,
+        })
+      : undefined;
     const provider = resolveDatabaseUserAdminProviderForConnection(config);
     const plan: AuthorizationPlan = provider
-      ? buildCreateDatabaseAuthorizationPlan({ provider, database: name, createSql: sql, users: createDatabaseSelectedUsers.value })
-      : { steps: [{ id: "create-database", label: `create database ${name}`, database: "", sql, operation: "createDatabase", targetDatabase: name }] };
+      ? buildCreateDatabaseAuthorizationPlan({ provider, database: name, createSql: sql, commentSql, users: createDatabaseSelectedUsers.value })
+      : {
+          steps: [
+            { id: "create-database", label: `create database ${name}`, database: "", sql, operation: "createDatabase", targetDatabase: name },
+            ...(commentSql ? [{ id: "comment-database", label: `comment database ${name}`, database: "", sql: commentSql, dependsOn: ["create-database"], operation: "commentDatabase" as const, targetDatabase: name }] : []),
+          ],
+        };
     createDatabaseAuthorizationPlan.value = plan;
     createDatabasePreviewSql.value = authorizationPlanSql(plan);
     createDatabaseAuthorizationResults.value = [];
@@ -2685,6 +2850,7 @@ async function applyCreateDatabaseAuthorizationPlan() {
 function createDatabaseAuthorizationStepLabel(result: AuthorizationStepResult): string {
   const step = result.step;
   if (step.operation === "createDatabase") return t("contextMenu.createDatabaseStep", { database: step.targetDatabase });
+  if (step.operation === "commentDatabase") return t("contextMenu.createDatabaseCommentStep", { database: step.targetDatabase });
   if (step.operation === "grantDatabase") return t("contextMenu.createDatabaseGrantStep", { user: step.subject, database: step.targetDatabase });
   if (step.operation === "grantCurrentObjects") {
     return t("userAdmin.stepGrantCurrentObjects", {
@@ -3350,11 +3516,34 @@ function databaseDialogCapabilities() {
     showCreateDatabaseDialog,
     createDatabaseName,
     canSetCreateDatabaseCharset: canSetCreateDatabaseCharset.value,
+    canSetCreateDatabasePostgresOptions: canSetCreateDatabasePostgresOptions.value,
+    canSetCreateDatabaseCompatibility: canSetCreateDatabaseCompatibility.value,
     createDatabaseCharset,
     createDatabaseCharsetOptions,
     createDatabaseCharsetLoading,
     normalizeCreateDatabaseCharset,
     createDatabaseCollation,
+    createDatabaseOwner,
+    createDatabaseTemplate,
+    createDatabaseEncoding,
+    createDatabaseLcCollate,
+    createDatabaseLcCtype,
+    createDatabaseCompatibility,
+    createDatabaseTablespace,
+    createDatabaseConnectionLimit,
+    createDatabaseTimezone,
+    createDatabaseComment,
+    createDatabaseShowAdvanced,
+    createDatabaseUserSearch,
+    createDatabaseTemplateOptions,
+    createDatabaseTablespaceOptions,
+    createDatabaseLocaleOptions,
+    createDatabaseMetadataLoading,
+    updateCreateDatabaseTemplate,
+    updateCreateDatabaseEncoding,
+    updateCreateDatabaseLcCollate,
+    updateCreateDatabaseLcCtype,
+    updateCreateDatabaseCompatibility,
     createDatabaseUsers,
     createDatabaseSelectedUsers,
     createDatabaseUsersLoading,

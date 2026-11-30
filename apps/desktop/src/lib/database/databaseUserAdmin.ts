@@ -20,6 +20,7 @@ export interface PrivilegeChangeInput {
   user: DatabaseUserIdentity;
   privileges: string[];
   database: string;
+  schema?: string;
   table?: string;
   grantOption?: boolean;
   scope?: PrivilegeScope;
@@ -192,12 +193,17 @@ export function postgresDropRoleSql(user: DatabaseUserIdentity): string {
   return `DROP ROLE ${quotePostgresIdentifier(user.user)};`;
 }
 
-export function postgresPrivilegeTargetSql(input: Pick<PrivilegeChangeInput, "scope" | "database" | "table">): string {
+export function postgresPrivilegeExecutionDatabase(scope: PrivilegeScope | undefined, database: string): string {
+  if (scope === "schema" || scope === "table") return database.trim();
+  return "";
+}
+
+export function postgresPrivilegeTargetSql(input: Pick<PrivilegeChangeInput, "scope" | "database" | "schema" | "table">): string {
   const scope = input.scope || "database";
   const name = input.database.trim();
   if (scope === "database") return `DATABASE ${quotePostgresIdentifier(name || "postgres")}`;
-  if (scope === "schema") return `SCHEMA ${quotePostgresIdentifier(name || "public")}`;
-  const schema = name || "public";
+  const schema = (input.schema ?? name).trim() || "public";
+  if (scope === "schema") return `SCHEMA ${quotePostgresIdentifier(schema)}`;
   const table = input.table?.trim() || "*";
   if (table === "*") return `ALL TABLES IN SCHEMA ${quotePostgresIdentifier(schema)}`;
   return `TABLE ${quotePostgresIdentifier(schema)}.${quotePostgresIdentifier(table)}`;

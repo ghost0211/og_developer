@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, toRefs, watch } from "vue";
-import { AlertTriangle, Check, Loader2, Clipboard, Plus, Trash2, Upload } from "@lucide/vue";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Loader2, Clipboard, Plus, Search, Trash2, Upload } from "@lucide/vue";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,17 @@ import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import CreateJobDialog from "@/components/objects/CreateJobDialog.vue";
+import {
+  OPENGAUSS_COMPATIBILITY_OPTIONS,
+  OPENGAUSS_TIMEZONE_OPTIONS,
+  POSTGRES_ENCODING_OPTIONS,
+  filterCreateDatabaseUsers,
+  isOpenGaussTimezoneSupported,
+  needsTemplate0ForDatabaseOptions,
+  normalizeOpenGaussCompatibility,
+  parseCreateDatabaseConnectionLimit,
+} from "@/lib/database/createDatabaseOptions";
+import type { DatabaseUserIdentity } from "@/lib/database/databaseUserAdmin";
 import { treeNodeRenameObjectName } from "@/lib/sidebar/treeNodeContext";
 
 const props = defineProps<{ controller: Record<string, any> }>();
@@ -59,6 +70,27 @@ const {
   createDatabaseCollation,
   createDatabaseCollationOptionsForCharset,
   createDatabaseCollationsByCharset,
+  createDatabaseOwner,
+  createDatabaseTemplate,
+  createDatabaseEncoding,
+  createDatabaseLcCollate,
+  createDatabaseLcCtype,
+  createDatabaseCompatibility,
+  createDatabaseTablespace,
+  createDatabaseConnectionLimit,
+  createDatabaseTimezone,
+  createDatabaseComment,
+  createDatabaseShowAdvanced,
+  createDatabaseUserSearch,
+  createDatabaseTemplateOptions,
+  createDatabaseTablespaceOptions,
+  createDatabaseLocaleOptions,
+  createDatabaseMetadataLoading,
+  updateCreateDatabaseTemplate,
+  updateCreateDatabaseEncoding,
+  updateCreateDatabaseLcCollate,
+  updateCreateDatabaseLcCtype,
+  updateCreateDatabaseCompatibility,
   createDatabaseUsers,
   createDatabaseSelectedUsers,
   createDatabaseUsersLoading,
@@ -123,10 +155,60 @@ const {
   schemaCommentPreviewSql,
   confirmEditSchemaComment,
   canSetCreateDatabaseCharset,
+  canSetCreateDatabasePostgresOptions,
+  canSetCreateDatabaseCompatibility,
   updateCreateDatabaseCharset,
   canEditDatabaseCharsetCollation,
   updateEditDatabaseCharset,
 } = toRefs(props.controller);
+
+const createDatabaseOwnerOptions = computed(() => Array.from(new Set(((createDatabaseUsers?.value ?? []) as DatabaseUserIdentity[]).map((user) => user.user).filter(Boolean))));
+
+const createDatabaseOwnerRoleByName = computed(() => {
+  const details = new Map<string, string>();
+  for (const user of (createDatabaseUsers?.value ?? []) as DatabaseUserIdentity[]) {
+    if (user.user && user.host && !details.has(user.user)) details.set(user.user, user.host);
+  }
+  return details;
+});
+
+const filteredCreateDatabaseUsers = computed(() => filterCreateDatabaseUsers((createDatabaseUsers?.value ?? []) as DatabaseUserIdentity[], createDatabaseUserSearch?.value ?? "", (user) => createDatabaseUserLabel?.value?.(user) ?? user.user));
+
+const createDatabaseConnectionLimitResult = computed(() => parseCreateDatabaseConnectionLimit(createDatabaseConnectionLimit?.value ?? ""));
+
+const createDatabaseTimezoneSupported = computed(() => isOpenGaussTimezoneSupported(createDatabaseCompatibility?.value ?? ""));
+
+const showCreateDatabaseTemplate0Hint = computed(
+  () =>
+    needsTemplate0ForDatabaseOptions({
+      encoding: createDatabaseEncoding?.value ?? "",
+      lcCollate: createDatabaseLcCollate?.value ?? "",
+      lcCtype: createDatabaseLcCtype?.value ?? "",
+    }) && (createDatabaseTemplate?.value ?? "").trim() !== "template0",
+);
+
+const createDatabaseAdvancedCount = computed(() => {
+  const values = [
+    createDatabaseLcCollate?.value ?? "",
+    createDatabaseLcCtype?.value ?? "",
+    createDatabaseTablespace?.value ?? "",
+    createDatabaseConnectionLimit?.value ?? "",
+    canSetCreateDatabaseCompatibility?.value && createDatabaseTimezoneSupported.value ? (createDatabaseTimezone?.value ?? "") : "",
+    createDatabaseComment?.value ?? "",
+  ];
+  return values.filter((value) => value.trim().length > 0).length;
+});
+
+function createDatabaseCompatibilityLabel(option: string): string {
+  const normalized = option.trim().toUpperCase();
+  if (normalized === "A") return t.value("contextMenu.createDatabaseCompatibilityA");
+  if (normalized === "B") return t.value("contextMenu.createDatabaseCompatibilityB");
+  if (normalized === "PG") return t.value("contextMenu.createDatabaseCompatibilityPG");
+  if (normalized === "C") return t.value("contextMenu.createDatabaseCompatibilityC");
+  if (normalized === "D") return t.value("contextMenu.createDatabaseCompatibilityD");
+  if (normalized === "M") return t.value("contextMenu.createDatabaseCompatibilityM");
+  return option;
+}
 
 const renameObjectCurrentName = computed(() => (node?.value ? treeNodeRenameObjectName(node.value) : ""));
 
@@ -480,82 +562,335 @@ watch(
   </Dialog>
 
   <Dialog v-model:open="showCreateDatabaseDialog">
-    <DialogContent class="sm:max-w-[400px]">
+    <DialogContent class="sm:max-w-[560px]">
       <DialogHeader>
         <DialogTitle>{{ t("contextMenu.createDatabase") }}</DialogTitle>
       </DialogHeader>
-      <Input v-model="createDatabaseName" :placeholder="t('contextMenu.createDatabaseNamePlaceholder')" @keydown.enter.prevent="confirmCreateDatabase" />
-      <div v-if="canSetCreateDatabaseCharset" class="grid gap-2">
+      <div class="grid max-h-[72vh] gap-3.5 overflow-y-auto pr-1">
         <div class="grid gap-1.5">
-          <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseCharset") }}</label>
-          <SearchableSelect
-            :model-value="createDatabaseCharset"
-            :options="createDatabaseCharsetOptions"
-            :placeholder="t('contextMenu.createDatabaseCharsetPlaceholder')"
-            :search-placeholder="t('contextMenu.createDatabaseCharsetSearchPlaceholder')"
-            :empty-text="t('contextMenu.createDatabaseCharsetEmpty')"
-            :loading-text="t('contextMenu.createDatabaseCharsetLoading')"
-            :loading="createDatabaseCharsetLoading"
-            :normalize-custom="normalizeCreateDatabaseCharset"
-            allow-custom
-            trigger-variant="outline"
-            trigger-class="h-9 w-full max-w-none justify-between border bg-background px-3 text-sm shadow-xs hover:bg-accent"
-            content-class="w-[var(--reka-popover-trigger-width)]"
-            @update:model-value="updateCreateDatabaseCharset"
-          >
-            <template #custom-option-label="{ value }">
-              <span class="truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
-            </template>
-          </SearchableSelect>
+          <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseNamePlaceholder") }}</label>
+          <Input v-model="createDatabaseName" class="h-8 text-xs" :placeholder="t('contextMenu.createDatabaseNamePlaceholder')" @keydown.enter.prevent="confirmCreateDatabase" />
         </div>
-        <div class="grid gap-1.5">
-          <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseCollation") }}</label>
-          <SearchableSelect
-            v-model="createDatabaseCollation"
-            :options="createDatabaseCollationOptionsForCharset(createDatabaseCharset, createDatabaseCollationsByCharset)"
-            :placeholder="t('contextMenu.createDatabaseCollationPlaceholder')"
-            :search-placeholder="t('contextMenu.createDatabaseCollationSearchPlaceholder')"
-            :empty-text="t('contextMenu.createDatabaseCollationEmpty')"
-            :loading-text="t('contextMenu.createDatabaseCollationLoading')"
-            :loading="createDatabaseCharsetLoading"
-            :normalize-custom="normalizeCreateDatabaseCharset"
-            allow-custom
-            trigger-variant="outline"
-            trigger-class="h-9 w-full max-w-none justify-between border bg-background px-3 text-sm shadow-xs hover:bg-accent"
-            content-class="w-[var(--reka-popover-trigger-width)]"
-          >
-            <template #custom-option-label="{ value }">
-              <span class="truncate">{{ t("contextMenu.createDatabaseCollationCustomOption", { value }) }}</span>
-            </template>
-          </SearchableSelect>
-        </div>
-      </div>
-      <div v-if="createDatabaseUsersLoading || createDatabaseUsers.length > 0" class="grid gap-2">
-        <div class="flex items-center justify-between gap-2">
-          <div>
-            <div class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseUsers") }}</div>
-            <div class="mt-1 text-[11px] text-muted-foreground">{{ t("contextMenu.createDatabaseUsersHint") }}</div>
+
+        <div v-if="canSetCreateDatabasePostgresOptions" class="grid gap-3">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div v-if="canSetCreateDatabaseCompatibility" class="grid gap-1.5">
+              <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseCompatibility") }}</label>
+              <SearchableSelect
+                :model-value="createDatabaseCompatibility"
+                :options="[...OPENGAUSS_COMPATIBILITY_OPTIONS]"
+                :placeholder="t('contextMenu.createDatabaseCompatibilityPlaceholder')"
+                :search-placeholder="t('contextMenu.createDatabaseCompatibilitySearchPlaceholder')"
+                :empty-text="t('contextMenu.createDatabaseCompatibilityEmpty')"
+                :display-name="createDatabaseCompatibilityLabel"
+                :normalize-custom="normalizeOpenGaussCompatibility"
+                allow-custom
+                clearable
+                trigger-variant="outline"
+                trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                content-class="w-[var(--reka-popover-trigger-width)]"
+                list-class="w-full"
+                item-class="h-7 text-xs"
+                @update:model-value="updateCreateDatabaseCompatibility"
+              >
+                <template #custom-option-label="{ value }">
+                  <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                </template>
+              </SearchableSelect>
+            </div>
+
+            <div class="grid gap-1.5">
+              <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseOwner") }}</label>
+              <SearchableSelect
+                v-model="createDatabaseOwner"
+                :options="createDatabaseOwnerOptions"
+                :placeholder="t('contextMenu.createDatabaseOwnerPlaceholder')"
+                :search-placeholder="t('contextMenu.createDatabaseOwnerSearchPlaceholder')"
+                :empty-text="t('contextMenu.createDatabaseOwnerEmpty')"
+                :loading-text="t('contextMenu.createDatabaseUsersLoading')"
+                :loading="createDatabaseUsersLoading"
+                allow-custom
+                clearable
+                trigger-variant="outline"
+                trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                content-class="w-[var(--reka-popover-trigger-width)]"
+                list-class="w-full"
+                item-class="h-7 text-xs"
+              >
+                <template #option-label="{ option, label }">
+                  <div class="flex min-w-0 items-center justify-between gap-2">
+                    <span class="min-w-0 flex-1 truncate">{{ label }}</span>
+                    <span v-if="createDatabaseOwnerRoleByName.get(option)" class="shrink-0 text-[10px] text-muted-foreground">{{ createDatabaseOwnerRoleByName.get(option) }}</span>
+                  </div>
+                </template>
+                <template #custom-option-label="{ value }">
+                  <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                </template>
+              </SearchableSelect>
+            </div>
+
+            <div class="grid gap-1.5">
+              <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseEncoding") }}</label>
+              <SearchableSelect
+                :model-value="createDatabaseEncoding"
+                :options="[...POSTGRES_ENCODING_OPTIONS]"
+                :placeholder="t('contextMenu.createDatabaseEncodingPlaceholder')"
+                :search-placeholder="t('contextMenu.createDatabaseEncodingSearchPlaceholder')"
+                :empty-text="t('contextMenu.createDatabaseEncodingEmpty')"
+                allow-custom
+                clearable
+                trigger-variant="outline"
+                trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                content-class="w-[var(--reka-popover-trigger-width)]"
+                list-class="w-full"
+                item-class="h-7 text-xs"
+                @update:model-value="updateCreateDatabaseEncoding"
+              >
+                <template #custom-option-label="{ value }">
+                  <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                </template>
+              </SearchableSelect>
+            </div>
+
+            <div class="grid gap-1.5">
+              <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseTemplate") }}</label>
+              <SearchableSelect
+                :model-value="createDatabaseTemplate"
+                :options="createDatabaseTemplateOptions"
+                :placeholder="t('contextMenu.createDatabaseTemplatePlaceholder')"
+                :search-placeholder="t('contextMenu.createDatabaseTemplateSearchPlaceholder')"
+                :empty-text="t('contextMenu.createDatabaseTemplateEmpty')"
+                :loading-text="t('contextMenu.createDatabaseMetadataLoading')"
+                :loading="createDatabaseMetadataLoading"
+                allow-custom
+                clearable
+                trigger-variant="outline"
+                trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                content-class="w-[var(--reka-popover-trigger-width)]"
+                list-class="w-full"
+                item-class="h-7 text-xs"
+                @update:model-value="updateCreateDatabaseTemplate"
+              >
+                <template #custom-option-label="{ value }">
+                  <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                </template>
+              </SearchableSelect>
+            </div>
           </div>
-          <span class="text-[11px] text-muted-foreground">{{ t("contextMenu.createDatabaseUsersSelected", { count: createDatabaseSelectedUsers.length }) }}</span>
-        </div>
-        <div class="max-h-40 overflow-auto rounded-md border">
-          <div v-if="createDatabaseUsersLoading" class="flex items-center gap-2 p-3 text-xs text-muted-foreground">
-            <Loader2 class="h-3.5 w-3.5 animate-spin" />
-            {{ t("contextMenu.createDatabaseUsersLoading") }}
-          </div>
-          <template v-else>
-            <button v-for="user in createDatabaseUsers" :key="createDatabaseUserKey(user)" type="button" class="flex w-full items-center gap-2 border-b px-3 py-2 text-left text-xs last:border-b-0 hover:bg-muted/50" @click="toggleCreateDatabaseUser(user)">
-              <span class="flex h-3.5 w-3.5 items-center justify-center rounded border" :class="createDatabaseUserSelected(user) ? 'border-primary bg-primary text-primary-foreground' : 'border-border'">
-                <Check v-if="createDatabaseUserSelected(user)" class="h-2.5 w-2.5" />
+
+          <p v-if="showCreateDatabaseTemplate0Hint" class="text-[11px] text-amber-600 dark:text-amber-400">
+            {{ t("contextMenu.createDatabaseTemplate0Hint") }}
+          </p>
+
+          <div class="rounded-md border bg-muted/20">
+            <button type="button" class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-muted-foreground hover:text-foreground" @click="createDatabaseShowAdvanced = !createDatabaseShowAdvanced">
+              <span class="flex items-center gap-1.5">
+                <ChevronDown v-if="createDatabaseShowAdvanced" class="h-3.5 w-3.5" />
+                <ChevronRight v-else class="h-3.5 w-3.5" />
+                <span>{{ t("contextMenu.createDatabaseAdvancedOptions") }}</span>
               </span>
-              <span class="truncate">{{ createDatabaseUserLabel(user) }}</span>
+              <span v-if="createDatabaseAdvancedCount > 0" class="shrink-0 whitespace-nowrap rounded-full border bg-background px-1.5 py-0.5 text-[10px] font-normal text-foreground">
+                {{ t("contextMenu.createDatabaseAdvancedSelected", { count: createDatabaseAdvancedCount }) }}
+              </span>
             </button>
-          </template>
+            <div v-if="createDatabaseShowAdvanced" class="grid grid-cols-1 gap-3 border-t p-3 sm:grid-cols-2">
+              <div class="grid gap-1.5">
+                <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseLcCollate") }}</label>
+                <SearchableSelect
+                  :model-value="createDatabaseLcCollate"
+                  :options="createDatabaseLocaleOptions"
+                  :placeholder="t('contextMenu.createDatabaseLocalePlaceholder')"
+                  :search-placeholder="t('contextMenu.createDatabaseLocaleSearchPlaceholder')"
+                  :empty-text="t('contextMenu.createDatabaseLocaleEmpty')"
+                  :loading-text="t('contextMenu.createDatabaseMetadataLoading')"
+                  :loading="createDatabaseMetadataLoading"
+                  allow-custom
+                  clearable
+                  trigger-variant="outline"
+                  trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                  content-class="w-[var(--reka-popover-trigger-width)]"
+                  list-class="w-full"
+                  item-class="h-7 text-xs"
+                  @update:model-value="updateCreateDatabaseLcCollate"
+                >
+                  <template #custom-option-label="{ value }">
+                    <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                  </template>
+                </SearchableSelect>
+              </div>
+
+              <div class="grid gap-1.5">
+                <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseLcCtype") }}</label>
+                <SearchableSelect
+                  :model-value="createDatabaseLcCtype"
+                  :options="createDatabaseLocaleOptions"
+                  :placeholder="t('contextMenu.createDatabaseLocalePlaceholder')"
+                  :search-placeholder="t('contextMenu.createDatabaseLocaleSearchPlaceholder')"
+                  :empty-text="t('contextMenu.createDatabaseLocaleEmpty')"
+                  :loading-text="t('contextMenu.createDatabaseMetadataLoading')"
+                  :loading="createDatabaseMetadataLoading"
+                  allow-custom
+                  clearable
+                  trigger-variant="outline"
+                  trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                  content-class="w-[var(--reka-popover-trigger-width)]"
+                  list-class="w-full"
+                  item-class="h-7 text-xs"
+                  @update:model-value="updateCreateDatabaseLcCtype"
+                >
+                  <template #custom-option-label="{ value }">
+                    <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                  </template>
+                </SearchableSelect>
+              </div>
+
+              <div class="grid gap-1.5">
+                <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseTablespace") }}</label>
+                <SearchableSelect
+                  v-model="createDatabaseTablespace"
+                  :options="createDatabaseTablespaceOptions"
+                  :placeholder="t('contextMenu.createDatabaseTablespacePlaceholder')"
+                  :search-placeholder="t('contextMenu.createDatabaseTablespaceSearchPlaceholder')"
+                  :empty-text="t('contextMenu.createDatabaseTablespaceEmpty')"
+                  :loading-text="t('contextMenu.createDatabaseMetadataLoading')"
+                  :loading="createDatabaseMetadataLoading"
+                  allow-custom
+                  clearable
+                  trigger-variant="outline"
+                  trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                  content-class="w-[var(--reka-popover-trigger-width)]"
+                  list-class="w-full"
+                  item-class="h-7 text-xs"
+                >
+                  <template #custom-option-label="{ value }">
+                    <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                  </template>
+                </SearchableSelect>
+              </div>
+
+              <div class="grid gap-1.5">
+                <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseConnectionLimit") }}</label>
+                <Input v-model="createDatabaseConnectionLimit" type="number" min="-1" step="1" class="h-8 bg-background text-xs" :placeholder="t('contextMenu.createDatabaseConnectionLimitPlaceholder')" />
+                <p v-if="!createDatabaseConnectionLimitResult.valid" class="text-[11px] text-destructive">
+                  {{ t("contextMenu.createDatabaseConnectionLimitInvalid") }}
+                </p>
+              </div>
+
+              <div v-if="canSetCreateDatabaseCompatibility" class="grid gap-1.5 sm:col-span-2">
+                <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseTimezone") }}</label>
+                <SearchableSelect
+                  v-model="createDatabaseTimezone"
+                  :options="[...OPENGAUSS_TIMEZONE_OPTIONS]"
+                  :placeholder="t('contextMenu.createDatabaseTimezonePlaceholder')"
+                  :search-placeholder="t('contextMenu.createDatabaseTimezoneSearchPlaceholder')"
+                  :empty-text="t('contextMenu.createDatabaseTimezoneEmpty')"
+                  :disabled="!createDatabaseTimezoneSupported"
+                  allow-custom
+                  clearable
+                  trigger-variant="outline"
+                  trigger-class="h-8 w-full max-w-none justify-between border bg-background px-2.5 text-xs shadow-xs hover:bg-accent"
+                  content-class="w-[var(--reka-popover-trigger-width)]"
+                  list-class="w-full"
+                  item-class="h-7 text-xs"
+                >
+                  <template #custom-option-label="{ value }">
+                    <span class="block truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+                  </template>
+                </SearchableSelect>
+                <p v-if="!createDatabaseTimezoneSupported" class="text-[11px] text-muted-foreground">
+                  {{ t("contextMenu.createDatabaseTimezoneHint") }}
+                </p>
+              </div>
+
+              <div class="grid gap-1.5 sm:col-span-2">
+                <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.editDatabaseComment") }}</label>
+                <Input v-model="createDatabaseComment" class="h-8 bg-background text-xs" :placeholder="t('contextMenu.editDatabaseCommentPlaceholder')" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="canSetCreateDatabaseCharset" class="grid gap-2">
+          <div class="grid gap-1.5">
+            <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseCharset") }}</label>
+            <SearchableSelect
+              :model-value="createDatabaseCharset"
+              :options="createDatabaseCharsetOptions"
+              :placeholder="t('contextMenu.createDatabaseCharsetPlaceholder')"
+              :search-placeholder="t('contextMenu.createDatabaseCharsetSearchPlaceholder')"
+              :empty-text="t('contextMenu.createDatabaseCharsetEmpty')"
+              :loading-text="t('contextMenu.createDatabaseCharsetLoading')"
+              :loading="createDatabaseCharsetLoading"
+              :normalize-custom="normalizeCreateDatabaseCharset"
+              allow-custom
+              trigger-variant="outline"
+              trigger-class="h-9 w-full max-w-none justify-between border bg-background px-3 text-sm shadow-xs hover:bg-accent"
+              content-class="w-[var(--reka-popover-trigger-width)]"
+              @update:model-value="updateCreateDatabaseCharset"
+            >
+              <template #custom-option-label="{ value }">
+                <span class="truncate">{{ t("contextMenu.createDatabaseCharsetCustomOption", { value }) }}</span>
+              </template>
+            </SearchableSelect>
+          </div>
+          <div class="grid gap-1.5">
+            <label class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseCollation") }}</label>
+            <SearchableSelect
+              v-model="createDatabaseCollation"
+              :options="createDatabaseCollationOptionsForCharset(createDatabaseCharset, createDatabaseCollationsByCharset)"
+              :placeholder="t('contextMenu.createDatabaseCollationPlaceholder')"
+              :search-placeholder="t('contextMenu.createDatabaseCollationSearchPlaceholder')"
+              :empty-text="t('contextMenu.createDatabaseCollationEmpty')"
+              :loading-text="t('contextMenu.createDatabaseCollationLoading')"
+              :loading="createDatabaseCharsetLoading"
+              :normalize-custom="normalizeCreateDatabaseCharset"
+              allow-custom
+              trigger-variant="outline"
+              trigger-class="h-9 w-full max-w-none justify-between border bg-background px-3 text-sm shadow-xs hover:bg-accent"
+              content-class="w-[var(--reka-popover-trigger-width)]"
+            >
+              <template #custom-option-label="{ value }">
+                <span class="truncate">{{ t("contextMenu.createDatabaseCollationCustomOption", { value }) }}</span>
+              </template>
+            </SearchableSelect>
+          </div>
+        </div>
+
+        <div v-if="createDatabaseUsersLoading || createDatabaseUsers.length > 0" class="grid gap-2">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-xs font-medium text-muted-foreground">{{ t("contextMenu.createDatabaseUsers") }}</div>
+              <div class="mt-0.5 text-[11px] text-muted-foreground">{{ t("contextMenu.createDatabaseUsersHint") }}</div>
+            </div>
+            <span class="shrink-0 whitespace-nowrap text-[11px] text-muted-foreground">{{ t("contextMenu.createDatabaseUsersSelected", { count: createDatabaseSelectedUsers.length }) }}</span>
+          </div>
+          <div v-if="!createDatabaseUsersLoading && createDatabaseUsers.length > 0" class="flex h-8 items-center gap-2 rounded-md border bg-background px-2.5">
+            <Search class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <input v-model="createDatabaseUserSearch" class="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground" :placeholder="t('contextMenu.createDatabaseUsersSearchPlaceholder')" />
+          </div>
+          <div class="max-h-40 overflow-auto rounded-md border">
+            <div v-if="createDatabaseUsersLoading" class="flex items-center gap-2 p-3 text-xs text-muted-foreground">
+              <Loader2 class="h-3.5 w-3.5 animate-spin" />
+              {{ t("contextMenu.createDatabaseUsersLoading") }}
+            </div>
+            <div v-else-if="filteredCreateDatabaseUsers.length === 0" class="p-3 text-center text-xs text-muted-foreground">
+              {{ t("contextMenu.createDatabaseUsersEmpty") }}
+            </div>
+            <template v-else>
+              <button v-for="user in filteredCreateDatabaseUsers" :key="createDatabaseUserKey(user)" type="button" class="flex w-full items-center gap-2 border-b px-3 py-2 text-left text-xs last:border-b-0 hover:bg-muted/50" @click="toggleCreateDatabaseUser(user)">
+                <span class="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border" :class="createDatabaseUserSelected(user) ? 'border-primary bg-primary text-primary-foreground' : 'border-border'">
+                  <Check v-if="createDatabaseUserSelected(user)" class="h-2.5 w-2.5" />
+                </span>
+                <span class="min-w-0 flex-1 truncate">{{ createDatabaseUserLabel(user) }}</span>
+                <span v-if="user.host" class="shrink-0 rounded-full border bg-muted/40 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">{{ user.host }}</span>
+              </button>
+            </template>
+          </div>
         </div>
       </div>
       <DialogFooter>
         <Button variant="outline" @click="showCreateDatabaseDialog = false">{{ t("dangerDialog.cancel") }}</Button>
-        <Button :disabled="!createDatabaseName.trim()" @click="confirmCreateDatabase">{{ t("contextMenu.previewCreateDatabaseSql") }}</Button>
+        <Button :disabled="!createDatabaseName.trim() || (canSetCreateDatabasePostgresOptions && !createDatabaseConnectionLimitResult.valid)" @click="confirmCreateDatabase">{{ t("contextMenu.previewCreateDatabaseSql") }}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>

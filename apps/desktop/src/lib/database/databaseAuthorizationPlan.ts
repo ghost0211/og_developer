@@ -3,7 +3,7 @@ import { quotePostgresIdentifier, type CreatePrincipalInput, type DatabaseUserAd
 
 export type AuthorizationAccountType = "standard" | "admin";
 export type AuthorizationPreset = "readWrite" | "readOnly" | "ddl" | "dml" | "custom";
-export type AuthorizationStepOperation = "createUser" | "grantAdmin" | "createDatabase" | "grantDatabase" | "grantCurrentObjects" | "grantFutureObjects";
+export type AuthorizationStepOperation = "createUser" | "grantAdmin" | "createDatabase" | "commentDatabase" | "grantDatabase" | "grantCurrentObjects" | "grantFutureObjects";
 export type AuthorizationObjectScope = "schemas" | "tables" | "sequences" | "functions";
 
 export interface DatabaseAuthorizationSelection {
@@ -50,6 +50,7 @@ export interface CreateDatabaseAuthorizationPlanInput {
   provider: DatabaseUserAdminProvider;
   database: string;
   createSql: string;
+  commentSql?: string;
   users: DatabaseUserIdentity[];
 }
 
@@ -125,6 +126,18 @@ export function buildCreateDatabaseAuthorizationPlan(input: CreateDatabaseAuthor
       targetDatabase: input.database,
     },
   ];
+  const commentSql = input.commentSql?.trim();
+  if (commentSql) {
+    steps.push({
+      id: "comment-database",
+      label: `comment database ${input.database}`,
+      database: "",
+      sql: commentSql,
+      dependsOn: [createStepId],
+      operation: "commentDatabase",
+      targetDatabase: input.database,
+    });
+  }
   const postgresUsers: DatabaseUserIdentity[] = [];
   const postgresDatabaseGrantIds = new Map<string, string>();
   if (!input.provider.grantPrivilegesSql) return { steps };

@@ -73,7 +73,7 @@ pub struct RenameObjectSqlOptions {
     pub table_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDatabaseSqlOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +89,24 @@ pub struct CreateDatabaseSqlOptions {
     pub charset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lc_collate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lc_ctype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_compatibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_limit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_timezone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +264,9 @@ fn build_create_database_statement(options: &CreateDatabaseSqlOptions) -> Result
         return Err(format!("Creating databases is not supported for {}.", database_label(options.database_type)));
     }
     let name = quote_admin_identifier(options.database_type, &options.name);
+    if options.database_type.is_some_and(is_postgres_family_database) {
+        return build_postgres_create_database_statement(options, &name);
+    }
     let charset = clean_sql_option(options.charset.as_deref());
     let collation = clean_sql_option(options.collation.as_deref());
     if !supports_create_database_charset(options.database_type, options.driver_profile.as_deref()) || charset.is_empty()
@@ -254,6 +275,55 @@ fn build_create_database_statement(options: &CreateDatabaseSqlOptions) -> Result
     }
     let collate_clause = if collation.is_empty() { String::new() } else { format!(" COLLATE {collation}") };
     Ok(format!("CREATE DATABASE {name} CHARACTER SET {charset}{collate_clause};"))
+}
+
+fn build_postgres_create_database_statement(options: &CreateDatabaseSqlOptions, name: &str) -> Result<String, String> {
+    let is_opengauss = options.database_type == Some(DatabaseType::Opengauss);
+    let mut clauses = Vec::new();
+    if let Some(owner) = trim_non_empty(options.owner.as_deref()) {
+        clauses.push(format!("OWNER = {}", quote_admin_identifier(options.database_type, owner)));
+    }
+    if let Some(template) = trim_non_empty(options.template.as_deref()) {
+        clauses.push(format!("TEMPLATE = {}", quote_admin_identifier(options.database_type, template)));
+    }
+    if let Some(encoding) = trim_non_empty(options.encoding.as_deref()) {
+        clauses.push(format!("ENCODING = {}", quote_sql_string(encoding)));
+    }
+    if let Some(lc_collate) = trim_non_empty(options.lc_collate.as_deref()) {
+        clauses.push(format!("LC_COLLATE = {}", quote_sql_string(lc_collate)));
+    }
+    if let Some(lc_ctype) = trim_non_empty(options.lc_ctype.as_deref()) {
+        clauses.push(format!("LC_CTYPE = {}", quote_sql_string(lc_ctype)));
+    }
+    let compatibility = if is_opengauss { trim_non_empty(options.db_compatibility.as_deref()) } else { None };
+    if let Some(compat) = compatibility {
+        clauses.push(format!("DBCOMPATIBILITY = {}", quote_sql_string(compat)));
+    }
+    if let Some(tablespace) = trim_non_empty(options.tablespace.as_deref()) {
+        clauses.push(format!("TABLESPACE = {}", quote_admin_identifier(options.database_type, tablespace)));
+    }
+    if let Some(limit) = options.connection_limit {
+        if limit < -1 {
+            return Err("Connection limit must be -1 (unlimited) or a non-negative integer.".to_string());
+        }
+        clauses.push(format!("CONNECTION LIMIT = {limit}"));
+    }
+    if is_opengauss {
+        if let Some(timezone) = trim_non_empty(options.db_timezone.as_deref()) {
+            if compatibility.is_some_and(|compat| !compat.eq_ignore_ascii_case("A")) {
+                return Err("DBTIMEZONE is only supported with DBCOMPATIBILITY = 'A' in openGauss.".to_string());
+            }
+            clauses.push(format!("DBTIMEZONE = {}", quote_sql_string(timezone)));
+        }
+    }
+    if clauses.is_empty() {
+        return Ok(format!("CREATE DATABASE {name};"));
+    }
+    Ok(format!("CREATE DATABASE {name} WITH {};", clauses.join(" ")))
+}
+
+fn trim_non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 fn database_label(database_type: Option<DatabaseType>) -> String {
@@ -703,15 +773,33 @@ mod tests {
         assert_eq!(
             build_create_database_sql(CreateDatabaseSqlOptions {
                 database_type: Some(DatabaseType::Postgres),
-                driver_profile: None,
-                target: None,
-                parent: None,
                 name: "analytics".to_string(),
-                charset: None,
-                collation: None,
+                ..Default::default()
             })
             .unwrap(),
             "CREATE DATABASE analytics;"
+        );
+    }
+
+    #[test]
+    fn builds_postgres_create_database_sql_with_options_and_ignores_opengauss_only_clauses() {
+        assert_eq!(
+            build_create_database_sql(CreateDatabaseSqlOptions {
+                database_type: Some(DatabaseType::Postgres),
+                name: "AppDb".to_string(),
+                owner: Some("app_owner".to_string()),
+                template: Some("template0".to_string()),
+                encoding: Some("UTF8".to_string()),
+                lc_collate: Some("en_US.UTF-8".to_string()),
+                lc_ctype: Some("en_US.UTF-8".to_string()),
+                db_compatibility: Some("B".to_string()),
+                tablespace: Some("pg_default".to_string()),
+                connection_limit: Some(50),
+                db_timezone: Some("PRC".to_string()),
+                ..Default::default()
+            })
+            .unwrap(),
+            "CREATE DATABASE \"AppDb\" WITH OWNER = app_owner TEMPLATE = template0 ENCODING = 'UTF8' LC_COLLATE = 'en_US.UTF-8' LC_CTYPE = 'en_US.UTF-8' TABLESPACE = pg_default CONNECTION LIMIT = 50;"
         );
     }
 
@@ -874,16 +962,51 @@ mod tests {
         assert_eq!(
             build_create_database_sql(CreateDatabaseSqlOptions {
                 database_type: Some(DatabaseType::Opengauss),
-                driver_profile: None,
-                target: None,
-                parent: None,
                 name: "analytics".to_string(),
-                charset: None,
-                collation: None,
+                ..Default::default()
             })
             .unwrap(),
             "CREATE DATABASE analytics;"
         );
+    }
+
+    #[test]
+    fn builds_opengauss_create_database_sql_with_compatibility_and_options() {
+        assert_eq!(
+            build_create_database_sql(CreateDatabaseSqlOptions {
+                database_type: Some(DatabaseType::Opengauss),
+                name: "biz_db".to_string(),
+                owner: Some("App\"Owner".to_string()),
+                template: Some("template0".to_string()),
+                encoding: Some("UTF8".to_string()),
+                lc_collate: Some("C".to_string()),
+                lc_ctype: Some("C".to_string()),
+                db_compatibility: Some("A".to_string()),
+                tablespace: Some("ts_data".to_string()),
+                connection_limit: Some(-1),
+                db_timezone: Some("PRC".to_string()),
+                ..Default::default()
+            })
+            .unwrap(),
+            "CREATE DATABASE biz_db WITH OWNER = \"App\"\"Owner\" TEMPLATE = template0 ENCODING = 'UTF8' LC_COLLATE = 'C' LC_CTYPE = 'C' DBCOMPATIBILITY = 'A' TABLESPACE = ts_data CONNECTION LIMIT = -1 DBTIMEZONE = 'PRC';"
+        );
+
+        assert!(build_create_database_sql(CreateDatabaseSqlOptions {
+            database_type: Some(DatabaseType::Opengauss),
+            name: "biz_db".to_string(),
+            db_compatibility: Some("B".to_string()),
+            db_timezone: Some("PRC".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+        assert!(build_create_database_sql(CreateDatabaseSqlOptions {
+            database_type: Some(DatabaseType::Opengauss),
+            name: "biz_db".to_string(),
+            connection_limit: Some(-2),
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]

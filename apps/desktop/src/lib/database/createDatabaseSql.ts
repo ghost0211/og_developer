@@ -12,6 +12,15 @@ export interface CreateDatabaseSqlOptions {
   name: string;
   charset?: string;
   collation?: string;
+  owner?: string;
+  template?: string;
+  encoding?: string;
+  lcCollate?: string;
+  lcCtype?: string;
+  dbCompatibility?: string;
+  tablespace?: string;
+  connectionLimit?: number;
+  dbTimezone?: string;
 }
 
 export function supportsCreateDatabaseCharset(databaseType?: DatabaseType, driverProfile?: string | null): boolean {

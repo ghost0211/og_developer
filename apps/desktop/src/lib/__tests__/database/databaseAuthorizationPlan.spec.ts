@@ -131,4 +131,25 @@ describe("database authorization plans", () => {
     expect(results[0]?.status).toBe("failed");
     expect(results.slice(1).every((result) => result.status === "skipped")).toBe(true);
   });
+
+  it("adds database comment step dependent on database creation when commentSql is provided", () => {
+    const plan = buildCreateDatabaseAuthorizationPlan({
+      provider: postgresUserAdminProvider,
+      database: "app_db",
+      createSql: "CREATE DATABASE \"app_db\" WITH DBCOMPATIBILITY = 'B';",
+      commentSql: "COMMENT ON DATABASE app_db IS 'Business DB';",
+      users: [],
+    });
+
+    expect(plan.steps).toEqual([
+      expect.objectContaining({ id: "create-database", operation: "createDatabase", database: "" }),
+      expect.objectContaining({
+        id: "comment-database",
+        operation: "commentDatabase",
+        database: "",
+        dependsOn: ["create-database"],
+        sql: "COMMENT ON DATABASE app_db IS 'Business DB';",
+      }),
+    ]);
+  });
 });
