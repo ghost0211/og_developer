@@ -176,12 +176,28 @@ pub async fn connect_db(
         DatabaseType::Jdbc => state.external_driver_pool("jdbc", &db_config).await?,
     };
 
-    let pool_key = id.clone();
-    state.connections.write().await.insert(pool_key, pool);
-    state.configs.write().await.insert(id.clone(), connected_config);
-    state.storage.save_connections(&[connected_db_config]).await.map_err(|e| e.to_string())?;
+    finalize_connected_pool(state.inner(), &id, attempt, pool, connected_config, &connected_db_config).await?;
 
     Ok(id)
+}
+
+async fn finalize_connected_pool(
+    state: &AppState,
+    id: &str,
+    attempt: u64,
+    pool: PoolKind,
+    connected_config: ConnectionConfig,
+    connected_db_config: &ConnectionConfig,
+) -> Result<(), String> {
+    if let Err(err) =
+        state.insert_connection_pool_for_attempt(id, attempt, id.to_string(), pool, connected_db_config).await
+    {
+        state.reset_connection_transport_for_config(id, connected_db_config).await;
+        return Err(err);
+    }
+    // Only update runtime config cache; persisted connections are managed exclusively by save_connections.
+    state.configs.write().await.insert(id.to_string(), connected_config);
+    Ok(())
 }
 
 #[tauri::command]
@@ -279,4 +295,81 @@ pub async fn connection_final_proxy_port(
     _connection_id: String,
 ) -> Result<Option<u16>, String> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogdeveloper_core::storage::Storage;
+
+    async fn test_app_state() -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(format!("ogdeveloper-conn-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(&dir.join("storage.db")).await.unwrap();
+        Arc::new(AppState::new_with_plugin_dir(storage, dir.join("plugins")))
+    }
+
+    fn sample_connection(id: &str, name: &str, password: &str) -> ConnectionConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "db_type": "opengauss",
+            "host": "127.0.0.1",
+            "port": 15400,
+            "username": "sysadmin",
+            "password": password,
+            "database": "postgres",
+            "keepalive_interval_secs": 0
+        }))
+        .unwrap()
+    }
+
+    fn lazy_postgres_pool() -> PoolKind {
+        let mut cfg = deadpool_postgres::Config::new();
+        cfg.host = Some("127.0.0.1".to_string());
+        cfg.dbname = Some("postgres".to_string());
+        PoolKind::Postgres(cfg.create_pool(Some(deadpool_postgres::Runtime::Tokio1), tokio_postgres::NoTls).unwrap())
+    }
+
+    #[tokio::test]
+    async fn finalize_connected_pool_preserves_other_saved_connections_and_secrets() {
+        let state = test_app_state().await;
+        let conn1 = sample_connection("conn-1", "tygl_biz@192.168.10.158", "secret-1");
+        let conn2 = sample_connection("conn-2", "biz@192.168.10.158", "secret-2");
+        let conn3 = sample_connection("conn-3", "sysadmin@192.168.10.92", "secret-3");
+
+        save_connection_configs(&state, &[conn1, conn2, conn3.clone()]).await.unwrap();
+
+        let attempt = state.begin_connection_attempt_with_client_attempt(&conn3.id, Some(1)).await;
+        let db_config = metadata_connection_config(&conn3);
+        finalize_connected_pool(&state, &conn3.id, attempt, lazy_postgres_pool(), conn3.clone(), &db_config)
+            .await
+            .unwrap();
+
+        let saved = state.storage.load_connections().await.unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved.iter().find(|c| c.id == "conn-1").map(|c| c.password.as_str()), Some("secret-1"));
+        assert_eq!(saved.iter().find(|c| c.id == "conn-2").map(|c| c.password.as_str()), Some("secret-2"));
+        assert_eq!(saved.iter().find(|c| c.id == "conn-3").map(|c| c.password.as_str()), Some("secret-3"));
+        assert!(state.connections.read().await.contains_key("conn-3"));
+    }
+
+    #[tokio::test]
+    async fn finalize_connected_pool_rejects_superseded_attempt_without_modifying_storage() {
+        let state = test_app_state().await;
+        let conn1 = sample_connection("conn-1", "first", "secret-1");
+        let conn2 = sample_connection("conn-2", "second", "secret-2");
+        save_connection_configs(&state, &[conn1.clone(), conn2]).await.unwrap();
+
+        let first_attempt = state.begin_connection_attempt_with_client_attempt(&conn1.id, Some(1)).await;
+        let _second_attempt = state.begin_connection_attempt_with_client_attempt(&conn1.id, Some(2)).await;
+        let db_config = metadata_connection_config(&conn1);
+        let result =
+            finalize_connected_pool(&state, &conn1.id, first_attempt, lazy_postgres_pool(), conn1.clone(), &db_config)
+                .await;
+
+        assert!(result.is_err());
+        assert!(!state.connections.read().await.contains_key("conn-1"));
+        assert_eq!(state.storage.load_connections().await.unwrap().len(), 2);
+    }
 }
