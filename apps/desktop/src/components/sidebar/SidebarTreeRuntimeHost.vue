@@ -54,6 +54,7 @@ import {
   X,
   Settings2,
   RotateCcw,
+  Package,
 } from "@lucide/vue";
 import type { ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import { CONNECTION_ATTEMPT_CANCELLED_MESSAGE, useConnectionStore } from "@/stores/connectionStore";
@@ -324,11 +325,12 @@ const { copyStructureAs, copyStructureDocText, copyStructurePreview, exportData,
   acceptedSelectionIds: () => acceptedSelectionIds,
 });
 
-const { openAllDatabasesExport, openDataCompare, openDatabaseExport, openDatabaseSearch, openDiagram, openFieldLineage, openRecycleBin, openSchemaDiff, openSqlFileExecution, openStructureEditor, openTableImport, openTransfer } = useSidebarTreeToolRuntime({
+const { openAllDatabasesExport, openDataCompare, openDatabaseExport, openOgPackageExport, openOgPackageImport, openDatabaseSearch, openDiagram, openFieldLineage, openRecycleBin, openSchemaDiff, openSqlFileExecution, openStructureEditor, openTableImport, openTransfer } = useSidebarTreeToolRuntime({
   activeNode,
   connectionStore,
   queryStore,
   tableChildObjectName: tableChildDropObjectName,
+  acceptedSelectionIds: () => acceptedSelectionIds,
 });
 
 const emit = defineEmits<{
@@ -3642,6 +3644,9 @@ function exportDataSubmenu(includeSqlInsert = true): ContextMenuItem {
   ];
   if (includeSqlInsert) children.push({ label: "SQL INSERT", action: () => exportData("sql") });
   children.push({ label: "XLSX", action: () => exportDataXlsx() });
+  if (isTableNotView.value) {
+    children.push({ label: t("ogPackage.menuExportItem"), action: openOgPackageExport });
+  }
   return {
     label: t("contextMenu.exportData"),
     icon: Upload,
@@ -3900,6 +3905,9 @@ function buildDatabaseSidebarMenu(context: SidebarMenuFactoryContext): boolean {
     if (canOpenTableImport.value) {
       items.push({ label: t("contextMenu.importData"), action: openTableImport, icon: Download });
     }
+    if (supportsTableImport(currentDatabaseType()) && !!node.connectionId && !!node.database) {
+      items.push({ label: t("ogPackage.menuImport"), action: openOgPackageImport, icon: Package });
+    }
     if (canCreateSchema.value) {
       items.push({ label: t("contextMenu.createSchema"), action: openCreateSchemaDialog, icon: Plus });
     }
@@ -4058,6 +4066,9 @@ function buildObjectSidebarMenu(context: SidebarMenuFactoryContext): boolean {
     }
     if (canOpenTableImport.value) {
       items.push({ label: t("contextMenu.importData"), action: openTableImport, icon: Download });
+    }
+    if (isTableNotView.value && supportsTableImport(currentDatabaseType()) && !!node.connectionId && !!node.database) {
+      items.push({ label: t("ogPackage.menuImport"), action: openOgPackageImport, icon: Package });
     }
     if (isTableNotView.value) {
       items.push({ label: t("dataCompare.title"), action: openDataCompare, icon: ArrowRightLeft });
@@ -4594,6 +4605,7 @@ function buildObjectGroupSidebarMenu(context: SidebarMenuFactoryContext): boolea
       items.push({ label: t("contextMenu.createTable"), action: createTable, icon: Plus });
       if (canOpenTableImport.value) {
         items.push({ label: t("contextMenu.importData"), action: openTableImport, icon: Upload });
+        items.push({ label: t("ogPackage.menuImport"), action: openOgPackageImport, icon: Package });
       }
       if (canPasteTreeClipboardToCurrentNode() || canTransferTreeClipboardToCurrentNode()) {
         items.push({ label: t("contextMenu.pasteTable"), action: openPasteTableDialog, icon: Clipboard });

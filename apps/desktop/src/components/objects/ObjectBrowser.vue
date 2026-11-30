@@ -1530,6 +1530,19 @@ function openDatabaseExport(row: ObjectBrowserRow) {
   };
 }
 
+function openOgPackageExport(row: ObjectBrowserRow) {
+  const useBatch = isSelectedBatchTableContext(row);
+  const selectedTables = useBatch ? selectedTableRows.value.map((r) => r.name) : [];
+  connectionStore.databaseExportSource = {
+    connectionId: props.connection.id,
+    database: props.database,
+    schema: row.schema || selectedSchema.value,
+    tableName: !useBatch && row.type === "TABLE" ? row.name : undefined,
+    tableNames: useBatch ? selectedTables : undefined,
+    format: "ogpkg",
+  };
+}
+
 function setSelectedTableIds(ids: Set<string>) {
   selectedTableIds.value = new Set(ids);
 }
@@ -2588,6 +2601,9 @@ function exportDataSubmenu(item: ObjectBrowserRow): ContextMenuItem {
   ];
   formats.push({ label: "SQL INSERT", action: () => exportData(item, "sql") });
   formats.push({ label: "XLSX", action: () => exportDataXlsx(item) });
+  if (item.type === "TABLE") {
+    formats.push({ label: t("ogPackage.menuExportItem"), action: () => openOgPackageExport(item) });
+  }
   return {
     label: t("contextMenu.exportData"),
     icon: Upload,

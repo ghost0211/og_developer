@@ -10,6 +10,7 @@ pub mod history;
 pub mod jdbc;
 pub mod layout;
 pub mod mcp_policy;
+pub mod og_package;
 pub mod plugins;
 pub mod prompt_template;
 pub mod query;

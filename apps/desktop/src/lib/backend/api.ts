@@ -357,6 +357,13 @@ export const releaseTableImportSource = forward("releaseTableImportSource");
 export const beginDatabaseBackupSnapshot = forward("beginDatabaseBackupSnapshot");
 export const exportDatabaseSql = forward("exportDatabaseSql");
 export const cancelDatabaseExport = forward("cancelDatabaseExport");
+export const exportOgPackage = forward("exportOgPackage");
+export const cancelOgPackageExport = forward("cancelOgPackageExport");
+export const uploadOgPackageFile = forward("uploadOgPackageFile");
+export const releaseOgPackageUpload = forward("releaseOgPackageUpload");
+export const inspectOgPackage = forward("inspectOgPackage");
+export const importOgPackage = forward("importOgPackage");
+export const cancelOgPackageImport = forward("cancelOgPackageImport");
 export const exportQueryResultCsv = forward("exportQueryResultCsv");
 export const exportTableDataCsv = forward("exportTableDataCsv");
 export const exportQueryResultXlsx = forward("exportQueryResultXlsx");
@@ -454,6 +461,16 @@ export type {
   TableImportProgress,
   DatabaseExportRequest,
   ExportProgress,
+  OgPackageTableAction,
+  OgPackageImportPhase,
+  OgPackageExportRequest,
+  OgPackageInspectRequest,
+  OgPackageInspectTable,
+  OgPackageInspectResult,
+  OgPackageImportTablePlan,
+  OgPackageImportRequest,
+  OgPackageImportTableResult,
+  OgPackageImportProgress,
   TableExportProgress,
   TableExportStatus,
   TableExportRequest,

@@ -17,7 +17,8 @@ import { buildSelectedTablesPayload } from "@/lib/export/databaseExportSelection
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { useToast } from "@/composables/useToast";
 import { Input } from "@/components/ui/input";
-import { Download, Square, CheckSquare, Search, X, Loader2 } from "@lucide/vue";
+import PasswordInput from "@/components/ui/PasswordInput.vue";
+import { Download, Square, CheckSquare, Search, X, Loader2, Package, FileCode, Lock } from "@lucide/vue";
 import { formatDataTransferDuration, useExportTracker } from "@/composables/useExportTracker";
 
 const { t } = useI18n();
@@ -33,6 +34,7 @@ const props = defineProps<{
   prefillTable?: string;
   prefillTables?: string[];
   prefillAllDatabases?: boolean;
+  prefillFormat?: "sql" | "ogpkg";
 }>();
 
 // Connection / Database / Schema selectors
@@ -56,12 +58,16 @@ const filteredTables = computed(() => {
 const tableError = ref<string | null>(null);
 
 // Options
+const exportFormat = ref<"sql" | "ogpkg">("sql");
 const includeStructure = ref(true);
 const includeData = ref(true);
 const includeObjects = ref(true);
 const includeCreateDatabase = ref(false);
 const dropTableIfExists = ref(false);
 const omitAutoIncrement = ref(false);
+const encryptPackage = ref(false);
+const packagePassword = ref("");
+const packagePasswordConfirm = ref("");
 // `AUTO_INCREMENT` stripping is a MySQL-only DDL transform (backend gates on
 // db_type == mysql, which also covers MariaDB / TiDB / OceanBase-MySQL-mode).
 const isMysqlFamily = computed(() => false);
@@ -105,11 +111,25 @@ const exportElapsedText = computed(() => {
 
 const sqlConnections = computed(() => store.connections.filter((c) => !["redis", "mongodb", "elasticsearch", "easysearch", "qdrant", "milvus", "weaviate", "chromadb", "etcd", "zookeeper", "mq", "nacos"].includes(c.db_type)));
 
+const isOgPackage = computed(() => !exportAllDatabases.value && exportFormat.value === "ogpkg");
+
+const packagePasswordError = computed(() => {
+  if (!isOgPackage.value || !encryptPackage.value) return "";
+  if (!packagePassword.value.trim()) return t("ogPackage.passwordRequired");
+  if (packagePassword.value !== packagePasswordConfirm.value) return t("ogPackage.passwordMismatch");
+  return "";
+});
+
 const canExport = computed(() => {
+  if (isOgPackage.value) {
+    const hasContent = includeStructure.value || includeData.value;
+    if (!connectionId.value || !hasContent || isExporting.value || !!packagePasswordError.value) return false;
+    return !!database.value && !!schema.value && !loadingTables.value && !tableError.value && selectedTables.value.length > 0;
+  }
   const hasContent = includeStructure.value || includeData.value || includeObjects.value;
   if (!connectionId.value || !hasContent || isExporting.value) return false;
   if (exportAllDatabases.value) return selectedDatabases.value.length > 0 && !loadingMeta.value;
-  return database.value && schema.value && !loadingTables.value && !tableError.value && (tables.value.length === 0 || selectedTables.value.length > 0);
+  return !!database.value && !!schema.value && !loadingTables.value && !tableError.value && (tables.value.length === 0 || selectedTables.value.length > 0);
 });
 
 const selectedTableSet = computed(() => new Set(selectedTables.value));
@@ -257,13 +277,15 @@ async function startExport() {
 
   let filePath = "";
 
+  const ext = isOgPackage.value ? "ogpkg" : "sql";
+
   if (isTauriRuntime()) {
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
-      const safeName = sanitizeFileName(database.value || "database");
+      const safeName = sanitizeFileName(selectedTables.value.length === 1 && isOgPackage.value ? selectedTables.value[0]! : database.value || "database");
       const path = await save({
-        defaultPath: `${safeName}.sql`,
-        filters: [{ name: "SQL", extensions: ["sql"] }],
+        defaultPath: `${safeName}.${ext}`,
+        filters: isOgPackage.value ? [{ name: "OG Data Package", extensions: ["ogpkg"] }] : [{ name: "SQL", extensions: ["sql"] }],
       });
       if (!path) return;
       filePath = path;
@@ -273,7 +295,7 @@ async function startExport() {
     }
   } else {
     // Web mode: use a temp path; the server will handle the file
-    filePath = `__web_export_${exportId.value}.sql`;
+    filePath = `__web_export_${exportId.value}.${ext}`;
   }
 
   // Switch to the progress view only after the save dialog closes, and seed a
@@ -307,6 +329,43 @@ async function startExport() {
         enabled: includeData.value && (connectionType === "opengauss" || connectionType === "postgres"),
       },
       async (snapshotSessionId) => {
+        const handleProgress = (progress: api.ExportProgress) => {
+          exportProgress.value = { ...progress };
+          updateDatabaseExportTask(progress.exportId, progress);
+          if (progress.status === "Done") {
+            finishExportTiming();
+            exportDone.value = true;
+            isExporting.value = false;
+            toast(isOgPackage.value ? t("ogPackage.exportSuccess") : t("databaseExport.exportSuccess"), 3000);
+          } else if (progress.status === "Error") {
+            finishExportTiming();
+            exportError.value = progress.error;
+            isExporting.value = false;
+          } else if (progress.status === "Cancelled") {
+            finishExportTiming();
+            exportCancelled.value = true;
+            isExporting.value = false;
+          }
+        };
+
+        if (isOgPackage.value) {
+          const ogRequest: api.OgPackageExportRequest = {
+            exportId: exportId.value,
+            connectionId: connectionId.value,
+            database: database.value,
+            schema: schema.value,
+            filePath,
+            selectedTables: buildSelectedTablesPayload(tables.value, selectedTables.value),
+            includeStructure: includeStructure.value,
+            includeData: includeData.value,
+            password: encryptPackage.value ? packagePassword.value.trim() : undefined,
+            snapshotSessionId,
+            batchSize: 2000,
+          };
+          await api.exportOgPackage(ogRequest, handleProgress);
+          return;
+        }
+
         const request: api.DatabaseExportRequest = {
           exportId: exportId.value,
           connectionId: connectionId.value,
@@ -323,24 +382,7 @@ async function startExport() {
           snapshotSessionId,
           batchSize: 1000,
         };
-        await api.exportDatabaseSql(request, (progress) => {
-          exportProgress.value = { ...progress };
-          updateDatabaseExportTask(progress.exportId, progress);
-          if (progress.status === "Done") {
-            finishExportTiming();
-            exportDone.value = true;
-            isExporting.value = false;
-            toast(t("databaseExport.exportSuccess"), 3000);
-          } else if (progress.status === "Error") {
-            finishExportTiming();
-            exportError.value = progress.error;
-            isExporting.value = false;
-          } else if (progress.status === "Cancelled") {
-            finishExportTiming();
-            exportCancelled.value = true;
-            isExporting.value = false;
-          }
-        });
+        await api.exportDatabaseSql(request, handleProgress);
       },
       () => !exportError.value && !exportCancelled.value,
     );
@@ -537,6 +579,8 @@ async function cancelExport() {
       if (activeDatabaseExportId.value) {
         await api.cancelDatabaseExport(activeDatabaseExportId.value);
       }
+    } else if (isOgPackage.value) {
+      await api.cancelOgPackageExport(exportId.value);
     } else {
       await api.cancelDatabaseExport(exportId.value);
     }
@@ -557,12 +601,16 @@ function resetState() {
   exportAllDatabases.value = false;
   selectedDatabases.value = [];
   databaseFilter.value = "";
+  exportFormat.value = "sql";
   includeStructure.value = true;
   includeData.value = true;
   includeObjects.value = true;
   includeCreateDatabase.value = false;
   dropTableIfExists.value = false;
   omitAutoIncrement.value = false;
+  encryptPackage.value = false;
+  packagePassword.value = "";
+  packagePasswordConfirm.value = "";
   isExporting.value = false;
   exportProgress.value = null;
   exportDone.value = false;
@@ -661,6 +709,7 @@ watch(
     if (val) {
       resetState();
       exportAllDatabases.value = props.prefillAllDatabases ?? false;
+      exportFormat.value = props.prefillAllDatabases ? "sql" : (props.prefillFormat ?? "sql");
       pendingPrefillTable.value = props.prefillTable ?? "";
       pendingPrefillTables.value = props.prefillTables ?? [];
       if (props.prefillConnectionId) {
@@ -691,6 +740,27 @@ watch(
       <div class="flex-1 min-h-0 overflow-auto space-y-4 py-2">
         <!-- Connection / Database / Schema Selection -->
         <div v-if="!isExporting && !exportDone && !exportError && !exportCancelled" class="space-y-3">
+          <!-- Export Format Switcher -->
+          <div v-if="!exportAllDatabases" class="space-y-1.5">
+            <Label class="text-xs">{{ t("ogPackage.exportFormat") }}</Label>
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" class="flex flex-col items-start gap-0.5 rounded-md border p-2 text-left transition-colors" :class="exportFormat === 'sql' ? 'border-primary bg-primary/5' : 'border-border/70 hover:bg-muted/50'" @click="exportFormat = 'sql'">
+                <span class="flex items-center gap-1.5 text-xs font-medium">
+                  <FileCode class="w-3.5 h-3.5 text-primary" />
+                  {{ t("ogPackage.formatSql") }}
+                </span>
+                <span class="text-[11px] text-muted-foreground leading-snug">{{ t("ogPackage.formatSqlDesc") }}</span>
+              </button>
+              <button type="button" class="flex flex-col items-start gap-0.5 rounded-md border p-2 text-left transition-colors" :class="exportFormat === 'ogpkg' ? 'border-primary bg-primary/5' : 'border-border/70 hover:bg-muted/50'" @click="exportFormat = 'ogpkg'">
+                <span class="flex items-center gap-1.5 text-xs font-medium">
+                  <Package class="w-3.5 h-3.5 text-primary" />
+                  {{ t("ogPackage.formatOgpkg") }}
+                </span>
+                <span class="text-[11px] text-muted-foreground leading-snug">{{ t("ogPackage.formatOgpkgDesc") }}</span>
+              </button>
+            </div>
+          </div>
+
           <div class="space-y-1.5">
             <Label class="text-xs">{{ t("transfer.sourceConnection") }}</Label>
             <Select :model-value="connectionId" @update:model-value="(v: any) => (connectionId = String(v))">
@@ -816,17 +886,17 @@ watch(
               <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
               {{ t("databaseExport.includeStructure") }}
             </div>
-            <div v-if="isMysqlFamily" class="flex items-center gap-2 cursor-pointer text-xs" @click="includeCreateDatabase = !includeCreateDatabase">
+            <div v-if="!isOgPackage && isMysqlFamily" class="flex items-center gap-2 cursor-pointer text-xs" @click="includeCreateDatabase = !includeCreateDatabase">
               <CheckSquare v-if="includeCreateDatabase" class="w-3.5 h-3.5 text-primary shrink-0" />
               <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
               {{ t("databaseExport.includeCreateDatabase") }}
             </div>
-            <div class="flex items-center gap-2 text-xs" :class="includeStructure ? 'cursor-pointer' : 'cursor-not-allowed text-muted-foreground/50'" @click="includeStructure && (dropTableIfExists = !dropTableIfExists)">
+            <div v-if="!isOgPackage" class="flex items-center gap-2 text-xs" :class="includeStructure ? 'cursor-pointer' : 'cursor-not-allowed text-muted-foreground/50'" @click="includeStructure && (dropTableIfExists = !dropTableIfExists)">
               <CheckSquare v-if="dropTableIfExists && includeStructure" class="w-3.5 h-3.5 text-primary shrink-0" />
               <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
               {{ t("databaseExport.dropTableIfExists") }}
             </div>
-            <div v-if="includeStructure && isMysqlFamily" class="flex items-center gap-2 cursor-pointer text-xs" @click="omitAutoIncrement = !omitAutoIncrement">
+            <div v-if="!isOgPackage && includeStructure && isMysqlFamily" class="flex items-center gap-2 cursor-pointer text-xs" @click="omitAutoIncrement = !omitAutoIncrement">
               <CheckSquare v-if="omitAutoIncrement" class="w-3.5 h-3.5 text-primary shrink-0" />
               <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
               {{ t("databaseExport.omitAutoIncrement") }}
@@ -836,10 +906,28 @@ watch(
               <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
               {{ t("databaseExport.includeData") }}
             </div>
-            <div class="flex items-center gap-2 cursor-pointer text-xs" @click="includeObjects = !includeObjects">
+            <div v-if="!isOgPackage" class="flex items-center gap-2 cursor-pointer text-xs" @click="includeObjects = !includeObjects">
               <CheckSquare v-if="includeObjects" class="w-3.5 h-3.5 text-primary shrink-0" />
               <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
               {{ t("databaseExport.includeObjects") }}
+            </div>
+
+            <!-- Password Encryption (OG Package only) -->
+            <div v-if="isOgPackage" class="space-y-2 rounded-md border border-border/60 bg-muted/20 p-2.5">
+              <div class="flex items-center gap-2 cursor-pointer text-xs font-medium" @click="encryptPackage = !encryptPackage">
+                <CheckSquare v-if="encryptPackage" class="w-3.5 h-3.5 text-primary shrink-0" />
+                <Square v-else class="w-3.5 h-3.5 text-muted-foreground/40 shrink-0" />
+                <Lock class="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                <span>{{ t("ogPackage.encryptPackage") }}</span>
+              </div>
+              <div v-if="encryptPackage" class="space-y-2 pt-1">
+                <p class="text-[11px] text-muted-foreground leading-relaxed">{{ t("ogPackage.encryptHint") }}</p>
+                <div class="space-y-1.5">
+                  <PasswordInput v-model="packagePassword" input-class="h-8 text-xs" autocomplete="new-password" :placeholder="t('ogPackage.passwordPlaceholder')" />
+                  <PasswordInput v-model="packagePasswordConfirm" input-class="h-8 text-xs" autocomplete="new-password" :placeholder="t('ogPackage.passwordConfirmPlaceholder')" />
+                </div>
+                <p v-if="packagePasswordError" class="text-[11px] text-destructive">{{ packagePasswordError }}</p>
+              </div>
             </div>
           </div>
         </div>

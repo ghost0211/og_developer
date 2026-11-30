@@ -344,6 +344,12 @@ export const useConnectionStore = defineStore("connection", () => {
     tableName?: string;
     tableNames?: string[];
     allDatabases?: boolean;
+    format?: "sql" | "ogpkg";
+  } | null>(null);
+  const ogPackageImportSource = ref<{
+    connectionId: string;
+    database: string;
+    schema?: string;
   } | null>(null);
   const sidebarLayout = ref<SidebarLayout>(emptyLayout());
   const connectionGroupPaths = computed(() => buildConnectionGroupPathMap(sidebarLayout.value));
@@ -6001,6 +6007,7 @@ export const useConnectionStore = defineStore("connection", () => {
     fieldLineageSource,
     databaseSearchSource,
     databaseExportSource,
+    ogPackageImportSource,
     recycleBinSource,
     databaseCompatMode,
     ensureDatabaseCompatMode,

@@ -2587,6 +2587,7 @@ onUnmounted(() => {
           @open-guc-parameters="openGucParametersFromMenu"
           @open-command-window="openCommandWindowFromMenu"
           @open-table-import="void openTableImportFromMenu()"
+          @open-og-package-import="dialogs.showOgPackageImportDialog.value = true"
           @open-database-export="dialogs.showDatabaseExportDialog.value = true"
           @open-transfer="dialogs.showTransferDialog.value = true"
           @open-sql-file="dialogs.showSqlFileDialog.value = true"

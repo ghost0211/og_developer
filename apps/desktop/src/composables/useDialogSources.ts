@@ -14,6 +14,7 @@ const showTableDataGenerateDialog = ref(false);
 const showFieldLineageDialog = ref(false);
 const showDatabaseSearchDialog = ref(false);
 const showDatabaseExportDialog = ref(false);
+const showOgPackageImportDialog = ref(false);
 const showRecycleBinDialog = ref(false);
 const showImportLayoutConfirm = ref(false);
 const pendingImportLayout = ref<SidebarLayout | null>(null);
@@ -70,6 +71,10 @@ const databaseExportPrefillSchema = ref("");
 const databaseExportPrefillTable = ref("");
 const databaseExportPrefillTables = ref<string[]>([]);
 const databaseExportAllDatabases = ref(false);
+const databaseExportPrefillFormat = ref<"sql" | "ogpkg">("sql");
+const ogPackageImportPrefillConnectionId = ref("");
+const ogPackageImportPrefillDatabase = ref("");
+const ogPackageImportPrefillSchema = ref("");
 
 let watchersRegistered = false;
 
@@ -98,6 +103,13 @@ function clearDatabaseExportPrefill() {
   databaseExportPrefillTable.value = "";
   databaseExportPrefillTables.value = [];
   databaseExportAllDatabases.value = false;
+  databaseExportPrefillFormat.value = "sql";
+}
+
+function clearOgPackageImportPrefill() {
+  ogPackageImportPrefillConnectionId.value = "";
+  ogPackageImportPrefillDatabase.value = "";
+  ogPackageImportPrefillSchema.value = "";
 }
 
 export function useDialogSources() {
@@ -286,6 +298,7 @@ export function useDialogSources() {
           databaseExportPrefillTable.value = v.tableName ?? "";
           databaseExportPrefillTables.value = v.tableNames ?? [];
           databaseExportAllDatabases.value = v.allDatabases ?? false;
+          databaseExportPrefillFormat.value = v.format ?? "sql";
           showDatabaseExportDialog.value = true;
           connectionStore.databaseExportSource = null;
         }
@@ -294,6 +307,23 @@ export function useDialogSources() {
 
     watch(showDatabaseExportDialog, (open) => {
       if (!open) clearDatabaseExportPrefill();
+    });
+
+    watch(
+      () => connectionStore.ogPackageImportSource,
+      (v) => {
+        if (v) {
+          ogPackageImportPrefillConnectionId.value = v.connectionId;
+          ogPackageImportPrefillDatabase.value = v.database;
+          ogPackageImportPrefillSchema.value = v.schema ?? "";
+          showOgPackageImportDialog.value = true;
+          connectionStore.ogPackageImportSource = null;
+        }
+      },
+    );
+
+    watch(showOgPackageImportDialog, (open) => {
+      if (!open) clearOgPackageImportPrefill();
     });
   } // end watchersRegistered
 
@@ -377,6 +407,7 @@ export function useDialogSources() {
     showFieldLineageDialog,
     showDatabaseSearchDialog,
     showDatabaseExportDialog,
+    showOgPackageImportDialog,
     showRecycleBinDialog,
     showImportLayoutConfirm,
     pendingImportLayout,
@@ -432,6 +463,10 @@ export function useDialogSources() {
     databaseExportPrefillTable,
     databaseExportPrefillTables,
     databaseExportAllDatabases,
+    databaseExportPrefillFormat,
+    ogPackageImportPrefillConnectionId,
+    ogPackageImportPrefillDatabase,
+    ogPackageImportPrefillSchema,
     onExportClick,
     onExportConfirm,
     onImportClick,

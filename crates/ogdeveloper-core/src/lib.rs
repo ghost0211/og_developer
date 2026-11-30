@@ -34,6 +34,7 @@ pub mod history;
 pub mod jdbc;
 pub mod models;
 pub mod object_source_sql;
+pub mod og_package;
 pub mod opengauss_debug;
 pub mod opengauss_maintenance;
 pub mod opengauss_profiler;

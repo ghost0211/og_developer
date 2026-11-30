@@ -2348,6 +2348,99 @@ export interface ExportProgress {
   preparing?: boolean;
 }
 
+// --- OG Data Package (.ogpkg) ---
+export type OgPackageTableAction = "create" | "append" | "truncate" | "recreate" | "skip";
+
+export type OgPackageImportPhase = "preparing" | "structure" | "data" | "postData" | "done" | "error" | "cancelled";
+
+export interface OgPackageExportRequest {
+  exportId: string;
+  connectionId: string;
+  database: string;
+  schema: string;
+  filePath: string;
+  selectedTables?: string[];
+  includeStructure: boolean;
+  includeData: boolean;
+  password?: string;
+  snapshotSessionId?: string;
+  batchSize?: number;
+}
+
+export interface OgPackageInspectRequest {
+  filePath: string;
+  password?: string;
+  connectionId?: string;
+  database?: string;
+  targetSchema?: string;
+}
+
+export interface OgPackageInspectTable {
+  tableName: string;
+  sourceSchema: string;
+  rowCount: number;
+  columnCount: number;
+  hasStructure: boolean;
+  hasData: boolean;
+  existsInTarget: boolean;
+  recommendedAction: OgPackageTableAction;
+}
+
+export interface OgPackageInspectResult {
+  encrypted: boolean;
+  locked: boolean;
+  exportedAt?: string;
+  sourceDatabaseType?: string;
+  sourceCompatibility?: string;
+  targetCompatibility?: string;
+  sourceDatabase?: string;
+  sourceSchema?: string;
+  includeStructure: boolean;
+  includeData: boolean;
+  totalRows: number;
+  tables: OgPackageInspectTable[];
+}
+
+export interface OgPackageImportTablePlan {
+  tableName: string;
+  action: OgPackageTableAction;
+  importData: boolean;
+}
+
+export interface OgPackageImportRequest {
+  importId: string;
+  filePath: string;
+  password?: string;
+  connectionId: string;
+  database: string;
+  targetSchema: string;
+  createSchemaIfMissing: boolean;
+  onConflictDoNothing: boolean;
+  continueOnError: boolean;
+  tables: OgPackageImportTablePlan[];
+}
+
+export interface OgPackageImportTableResult {
+  tableName: string;
+  action: OgPackageTableAction;
+  structureCreated: boolean;
+  rowsImported: number;
+  status: string;
+  error?: string;
+}
+
+export interface OgPackageImportProgress {
+  importId: string;
+  phase: OgPackageImportPhase;
+  currentTable: string;
+  tableIndex: number;
+  totalTables: number;
+  rowsImported: number;
+  totalRows: number;
+  error?: string;
+  tableResults: OgPackageImportTableResult[];
+}
+
 // --- Table Export ---
 export type TableExportStatus = "Running" | "Writing" | "Done" | "Error" | "Cancelled";
 
@@ -2557,6 +2650,108 @@ export async function exportDatabaseSql(request: DatabaseExportRequest, onProgre
 
 export async function cancelDatabaseExport(exportId: string): Promise<void> {
   await invoke("cancel_database_export", { exportId });
+}
+
+export async function exportOgPackage(request: OgPackageExportRequest, onProgress: (progress: ExportProgress) => void): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let unlisten: UnlistenFn = () => {};
+    void (async () => {
+      unlisten = await listen<ExportProgress>("og-package-export-progress", (event) => {
+        if (event.payload.exportId !== request.exportId) return;
+        onProgress(event.payload);
+        if (event.payload.status === "Done") {
+          settled = true;
+          unlisten();
+          resolve();
+        } else if (event.payload.status === "Error" || event.payload.status === "Cancelled") {
+          if (!settled) {
+            settled = true;
+            unlisten();
+            if (event.payload.status === "Cancelled") {
+              resolve();
+            } else {
+              reject(new Error(event.payload.error || "Export failed"));
+            }
+          }
+        }
+      });
+      try {
+        await invoke("export_og_package", { request });
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          unlisten();
+          reject(e);
+        }
+      }
+    })().catch((e) => {
+      if (!settled) {
+        settled = true;
+        reject(e);
+      }
+    });
+  });
+}
+
+export async function cancelOgPackageExport(exportId: string): Promise<void> {
+  await invoke("cancel_og_package_export", { exportId });
+}
+
+export async function uploadOgPackageFile(_file: File): Promise<{ filePath: string }> {
+  throw new Error("File upload is only used in web mode.");
+}
+
+export async function releaseOgPackageUpload(_filePath: string): Promise<void> {
+  // Desktop mode reads local files directly; no server-side upload to clean up.
+}
+
+export async function inspectOgPackage(request: OgPackageInspectRequest): Promise<OgPackageInspectResult> {
+  return invoke("inspect_og_package", { request });
+}
+
+export async function importOgPackage(request: OgPackageImportRequest, onProgress: (progress: OgPackageImportProgress) => void): Promise<OgPackageImportProgress> {
+  return new Promise<OgPackageImportProgress>((resolve, reject) => {
+    let settled = false;
+    let unlisten: UnlistenFn = () => {};
+    void (async () => {
+      unlisten = await listen<OgPackageImportProgress>("og-package-import-progress", (event) => {
+        if (event.payload.importId !== request.importId) return;
+        onProgress(event.payload);
+        if (event.payload.phase === "done" || event.payload.phase === "cancelled") {
+          if (!settled) {
+            settled = true;
+            unlisten();
+            resolve(event.payload);
+          }
+        } else if (event.payload.phase === "error") {
+          if (!settled) {
+            settled = true;
+            unlisten();
+            reject(new Error(event.payload.error || "Import failed"));
+          }
+        }
+      });
+      try {
+        await invoke("import_og_package", { request });
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          unlisten();
+          reject(e);
+        }
+      }
+    })().catch((e) => {
+      if (!settled) {
+        settled = true;
+        reject(e);
+      }
+    });
+  });
+}
+
+export async function cancelOgPackageImport(importId: string): Promise<void> {
+  await invoke("cancel_og_package_import", { importId });
 }
 
 export async function exportQueryResultCsv(filePath: string, columns: string[], rows: readonly (readonly XlsxCellValue[])[]): Promise<void> {

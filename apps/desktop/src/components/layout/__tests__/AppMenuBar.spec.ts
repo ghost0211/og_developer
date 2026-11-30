@@ -64,6 +64,7 @@ describe("AppMenuBar", () => {
       "open-guc-parameters",
       "open-command-window",
       "open-table-import",
+      "open-og-package-import",
       "open-database-export",
       "open-transfer",
       "open-sql-file",

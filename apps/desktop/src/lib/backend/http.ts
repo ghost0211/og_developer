@@ -80,6 +80,11 @@ import type {
   DatabaseBackupSnapshot,
   DatabaseExportRequest,
   ExportProgress,
+  OgPackageExportRequest,
+  OgPackageInspectRequest,
+  OgPackageInspectResult,
+  OgPackageImportRequest,
+  OgPackageImportProgress,
   TableExportRequest,
   TableExportProgress,
   QueryResultExportRequest,
@@ -2009,6 +2014,112 @@ function downloadDatabaseExportFile(exportId: string): void {
 
 export async function cancelDatabaseExport(exportId: string): Promise<void> {
   await post("/api/export/database/cancel", { exportId });
+}
+
+// --- OG Data Package (.ogpkg) ---
+
+export async function exportOgPackage(request: OgPackageExportRequest, onProgress: (progress: ExportProgress) => void): Promise<void> {
+  const res = await fetch(apiUrl("/api/export/og-package"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request }),
+  });
+  if (!res.ok) throw await backendResponseError(res);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const es = new EventSource(apiUrl(`/api/export/og-package/progress/${request.exportId}`));
+    es.onmessage = (e) => {
+      const progress: ExportProgress = JSON.parse(e.data);
+      onProgress(progress);
+      if (progress.status === "Done" || progress.status === "Error" || progress.status === "Cancelled") {
+        settled = true;
+        es.close();
+        if (progress.status === "Done") {
+          const a = document.createElement("a");
+          a.href = apiUrl(`/api/export/og-package/download/${request.exportId}`);
+          a.click();
+          resolve();
+        } else if (progress.status === "Cancelled") {
+          resolve();
+        } else {
+          reject(new Error(progress.error || "Export failed"));
+        }
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (!settled) {
+        settled = true;
+        reject(new Error("Export SSE connection failed"));
+      }
+    };
+  });
+}
+
+export async function cancelOgPackageExport(exportId: string): Promise<void> {
+  await post("/api/export/og-package/cancel", { exportId });
+}
+
+export async function uploadOgPackageFile(file: File): Promise<{ filePath: string }> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(apiUrl("/api/import/og-package/upload"), {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) throw await backendResponseError(res);
+  return res.json();
+}
+
+export async function releaseOgPackageUpload(filePath: string): Promise<void> {
+  try {
+    await post("/api/import/og-package/release", { filePath });
+  } catch {
+    // Ignore cleanup errors on close
+  }
+}
+
+export async function inspectOgPackage(request: OgPackageInspectRequest): Promise<OgPackageInspectResult> {
+  return post("/api/import/og-package/inspect", { request });
+}
+
+export async function importOgPackage(request: OgPackageImportRequest, onProgress: (progress: OgPackageImportProgress) => void): Promise<OgPackageImportProgress> {
+  const res = await fetch(apiUrl("/api/import/og-package/start"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request }),
+  });
+  if (!res.ok) throw await backendResponseError(res);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const es = new EventSource(apiUrl(`/api/import/og-package/progress/${request.importId}`));
+    es.onmessage = (e) => {
+      const progress: OgPackageImportProgress = JSON.parse(e.data);
+      onProgress(progress);
+      if (progress.phase === "done" || progress.phase === "cancelled") {
+        settled = true;
+        es.close();
+        resolve(progress);
+      } else if (progress.phase === "error") {
+        settled = true;
+        es.close();
+        reject(new Error(progress.error || "Import failed"));
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (!settled) {
+        settled = true;
+        reject(new Error("Import SSE connection failed"));
+      }
+    };
+  });
+}
+
+export async function cancelOgPackageImport(importId: string): Promise<void> {
+  await post("/api/import/og-package/cancel", { importId });
 }
 
 // --- Table Export ---

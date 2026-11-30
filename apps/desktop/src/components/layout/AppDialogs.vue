@@ -17,6 +17,7 @@ const ConfigPassphraseDialog = defineAsyncComponent(() => import("@/components/c
 const DatabaseSearchDialog = defineAsyncComponent(() => import("@/components/search/DatabaseSearchDialog.vue"));
 const SshHostKeyPromptDialog = defineAsyncComponent(() => import("@/components/ssh/SshHostKeyPromptDialog.vue"));
 const DatabaseExportDialog = defineAsyncComponent(() => import("@/components/export/DatabaseExportDialog.vue"));
+const OgPackageImportDialog = defineAsyncComponent(() => import("@/components/import/OgPackageImportDialog.vue"));
 const DataGenerateDialog = defineAsyncComponent(() => import("@/components/generate/DataGenerateDialog.vue"));
 const RecycleBinDialog = defineAsyncComponent(() => import("@/components/maintenance/RecycleBinDialog.vue"));
 import { useConnectionStore } from "@/stores/connectionStore";
@@ -252,6 +253,15 @@ watch(
     :prefill-table="dialogs.databaseExportPrefillTable.value"
     :prefill-tables="dialogs.databaseExportPrefillTables.value"
     :prefill-all-databases="dialogs.databaseExportAllDatabases.value"
+    :prefill-format="dialogs.databaseExportPrefillFormat.value"
+  />
+  <OgPackageImportDialog
+    v-if="dialogs.showOgPackageImportDialog.value"
+    v-model:open="dialogs.showOgPackageImportDialog.value"
+    :prefill-connection-id="dialogs.ogPackageImportPrefillConnectionId.value"
+    :prefill-database="dialogs.ogPackageImportPrefillDatabase.value"
+    :prefill-schema="dialogs.ogPackageImportPrefillSchema.value"
+    @imported="({ connectionId, database, schema }) => void connectionStore.refreshObjectListTreeNode(connectionId, database, schema)"
   />
   <RecycleBinDialog
     v-if="dialogs.showRecycleBinDialog.value"

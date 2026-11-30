@@ -19,6 +19,7 @@ pub mod history;
 pub mod keychain;
 pub mod list_sql_files;
 pub mod mongo_cmd;
+pub mod og_package;
 pub mod opengauss_debug;
 pub mod plugins;
 pub mod prompt_template;

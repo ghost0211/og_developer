@@ -33,6 +33,7 @@ import {
   Layers,
   Maximize2,
   Minimize2,
+  Package,
   PanelLeft,
   Play,
   PlayCircle,
@@ -124,6 +125,7 @@ const emit = defineEmits<{
   "open-guc-parameters": [];
   "open-command-window": [];
   "open-table-import": [];
+  "open-og-package-import": [];
   "open-database-export": [];
   "open-transfer": [];
   "open-sql-file": [];
@@ -498,6 +500,10 @@ const shortcutClass = "ml-auto pl-5 text-[10px] font-mono text-muted-foreground/
         <DropdownMenuItem :disabled="!hasConnections" :class="menuItemClass" @select="emit('open-table-import')">
           <Download :class="menuIconClass" />
           <span>{{ t("contextMenu.importData") }}...</span>
+        </DropdownMenuItem>
+        <DropdownMenuItem :disabled="!hasConnections" :class="menuItemClass" @select="emit('open-og-package-import')">
+          <Package :class="menuIconClass" />
+          <span>{{ t("ogPackage.menuImport") }}...</span>
         </DropdownMenuItem>
         <DropdownMenuItem :disabled="!hasConnections" :class="menuItemClass" @select="emit('open-database-export')">
           <Upload :class="menuIconClass" />

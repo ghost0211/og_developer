@@ -531,6 +531,22 @@ async fn main() {
         .route("/export/database/progress/{exportId}", get(routes::database_export::database_export_progress))
         .route("/export/database/cancel", post(routes::database_export::cancel_database_export))
         .route("/export/database/download/{exportId}", get(routes::database_export::database_export_download))
+        // OG Data Package (.ogpkg) export & smart import
+        .route("/export/og-package", post(routes::og_package::start_og_package_export))
+        .route("/export/og-package/progress/{exportId}", get(routes::og_package::og_package_export_progress))
+        .route("/export/og-package/cancel", post(routes::og_package::cancel_og_package_export))
+        .route("/export/og-package/download/{exportId}", get(routes::og_package::og_package_export_download))
+        .route(
+            "/import/og-package/upload",
+            post(routes::og_package::upload_og_package).layer(DefaultBodyLimit::max(
+                routes::og_package::MAX_OG_PACKAGE_UPLOAD_BYTES.saturating_add(1024 * 1024),
+            )),
+        )
+        .route("/import/og-package/release", post(routes::og_package::release_og_package_upload))
+        .route("/import/og-package/inspect", post(routes::og_package::inspect_og_package))
+        .route("/import/og-package/start", post(routes::og_package::start_og_package_import))
+        .route("/import/og-package/progress/{importId}", get(routes::og_package::og_package_import_progress))
+        .route("/import/og-package/cancel", post(routes::og_package::cancel_og_package_import))
         // Table export
         .route("/export/table", post(routes::table_export::start_table_export))
         .route("/export/table/progress/{exportId}", get(routes::table_export::table_export_progress))

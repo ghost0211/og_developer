@@ -2,13 +2,14 @@ import type { ShallowRef } from "vue";
 import type { useConnectionStore } from "@/stores/connectionStore";
 import type { useQueryStore } from "@/stores/queryStore";
 import type { TreeNode } from "@/types/database";
-import { allDatabasesExportSourceForNode, databaseExportSourceForNode } from "@/lib/sidebar/sidebarExportRuntime";
+import { allDatabasesExportSourceForNode, databaseExportSourceForNode, ogPackageExportSourceForTargets, ogPackageImportSourceForNode } from "@/lib/sidebar/sidebarExportRuntime";
 
 interface SidebarTreeToolRuntimeOptions {
   activeNode: ShallowRef<TreeNode>;
   connectionStore: ReturnType<typeof useConnectionStore>;
   queryStore: ReturnType<typeof useQueryStore>;
   tableChildObjectName: (node: TreeNode) => string;
+  acceptedSelectionIds?: () => readonly string[] | null;
 }
 
 export function useSidebarTreeToolRuntime(options: SidebarTreeToolRuntimeOptions) {
@@ -84,6 +85,14 @@ export function useSidebarTreeToolRuntime(options: SidebarTreeToolRuntimeOptions
     connectionStore.databaseExportSource = databaseExportSourceForNode(activeNode.value);
   }
 
+  function openOgPackageExport() {
+    connectionStore.databaseExportSource = ogPackageExportSourceForTargets(activeNode.value, connectionStore.treeNodes, options.acceptedSelectionIds?.() ?? connectionStore.selectedTreeNodeIds);
+  }
+
+  function openOgPackageImport() {
+    connectionStore.ogPackageImportSource = ogPackageImportSourceForNode(activeNode.value);
+  }
+
   function openAllDatabasesExport() {
     connectionStore.databaseExportSource = allDatabasesExportSourceForNode(activeNode.value);
   }
@@ -136,6 +145,8 @@ export function useSidebarTreeToolRuntime(options: SidebarTreeToolRuntimeOptions
     openAllDatabasesExport,
     openDataCompare,
     openDatabaseExport,
+    openOgPackageExport,
+    openOgPackageImport,
     openDatabaseSearch,
     openDiagram,
     openFieldLineage,
